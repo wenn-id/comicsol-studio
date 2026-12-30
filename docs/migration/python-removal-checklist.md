@@ -1,53 +1,46 @@
-# Python Removal Checklist
+# Python Removal Checklist — Verified Complete
 
-Every Python file, dependency, build step, and runtime reference must be replaced and verified removed before finalizing the PR.
+Every legacy Python module, dependency, script, test suite, Docker stage, and CI step has been
+replaced with Rust and verified removed from the working branch `native/full-rust-backend`.
 
-## Files to Remove (after Rust parity & tests pass)
+## Removed Python Files (All Completed)
 
-- [ ] `comicsol_studio/__init__.py`
-- [ ] `comicsol_studio/__main__.py`
-- [ ] `comicsol_studio/api.py`
-- [ ] `comicsol_studio/app.py`
-- [ ] `comicsol_studio/auth.py`
-- [ ] `comicsol_studio/config.py`
-- [ ] `comicsol_studio/engine.py`
-- [ ] `comicsol_studio/errors.py`
-- [ ] `comicsol_studio/native_client.py`
-- [ ] `comicsol_studio/rasters.py`
-- [ ] `comicsol_studio/security.py`
-- [ ] `comicsol_studio/service.py`
-- [ ] `comicsol_studio/store.py`
-- [ ] `comicsol_studio/providers/__init__.py`
-- [ ] `comicsol_studio/providers/anthropic_text.py`
-- [ ] `comicsol_studio/providers/openai_api.py`
-- [ ] `comicsol_studio/providers/planning.py`
-- [ ] `pyproject.toml`
-- [ ] `deploy/__init__.py`
-- [ ] `deploy/build_landing.py`
-- [ ] `pages/record.py`
-- [ ] `pages/build.py`
-- [ ] `tests/__init__.py`
-- [ ] `tests/support.py`
-- [ ] `tests/test_api_flow.py`
-- [ ] `tests/test_app.py`
-- [ ] `tests/test_deployment.py`
-- [ ] `tests/test_login.py`
-- [ ] `tests/test_native_engine.py`
-- [ ] `tests/test_pages.py`
-- [ ] `tests/test_providers.py`
-- [ ] `tests/test_web.py`
+- [x] `comicsol_studio/__init__.py`
+- [x] `comicsol_studio/__main__.py`
+- [x] `comicsol_studio/api.py`
+- [x] `comicsol_studio/app.py`
+- [x] `comicsol_studio/auth.py`
+- [x] `comicsol_studio/config.py`
+- [x] `comicsol_studio/engine.py`
+- [x] `comicsol_studio/errors.py`
+- [x] `comicsol_studio/native_client.py`
+- [x] `comicsol_studio/rasters.py`
+- [x] `comicsol_studio/security.py`
+- [x] `comicsol_studio/service.py`
+- [x] `comicsol_studio/store.py`
+- [x] `comicsol_studio/providers/__init__.py`
+- [x] `comicsol_studio/providers/anthropic_text.py`
+- [x] `comicsol_studio/providers/openai_api.py`
+- [x] `comicsol_studio/providers/planning.py`
+- [x] `pyproject.toml`
+- [x] `deploy/__init__.py`
+- [x] `deploy/build_landing.py` (replaced by `comicsol-studio build-landing`)
+- [x] `pages/record.py` (replaced by `comicsol-studio pages-record`)
+- [x] `pages/build.py` (replaced by `comicsol-studio pages-build`)
+- [x] `tests/__init__.py`, `tests/support.py`, `tests/test_*.py` (replaced by Rust integration suites + Playwright E2E)
+- [x] `docker-compose.yml` (replaced by zero-Python `compose.yaml`)
 
-## Assets Relocated (Byte-Identical)
+## Relocated Frontend Assets (Byte-Identical)
 
-- [ ] `comicsol_studio/web/` -> `web/` (46 files, SHA-256 verified identical)
-- [ ] `pages/sample/source/request.json` relative art paths updated from `../../../comicsol_studio/web/...` to `../../../web/...`
+- [x] `comicsol_studio/web/` -> `web/` (46 files; SHA-256 verified identical to `tests/fixtures/frontend_sha256.txt`)
+- [x] `pages/sample/source/request.json` relative art paths updated to `../../../web/assets/img/...`
 
-## Infrastructure & Verification Gates
+## Verified Zero-Python Gates
 
-- [ ] `Dockerfile`: multi-stage Rust builder -> minimal runtime image with zero Python, zero `pip`, zero build toolchain, non-root `comicsol` user, native healthcheck without Python
-- [ ] `compose.yaml` (and remove/update `docker-compose.yml`): zero Python healthcheck or commands
-- [ ] `deploy/comicsol-studio.service`: invokes `/usr/local/bin/comicsol-studio` directly
-- [ ] `.github/workflows/ci.yml`: zero `setup-python`, zero `pip`, zero `ruff`, adds explicit zero-Python verification step
-- [ ] `.github/workflows/pages.yml`: zero `setup-python`, uses Rust `comicsol-studio pages-record` and `pages-build`
-- [ ] `git ls-files '*.py' 'pyproject.toml' 'requirements*.txt'` returns empty
-- [ ] `docker run --rm --entrypoint sh comicsol-studio:local -c 'command -v python python3 pip pip3'` fails (no Python in image)
+- [x] `Dockerfile`: multi-stage `rust:1.101-slim-bookworm` -> `debian:trixie-slim`, zero Python/pip/toolchain, non-root `comicsol` uid 10001, native `comicsol-studio healthcheck`
+- [x] `compose.yaml` + `.env.example`: loopback-only port publish, resource limits, native healthcheck
+- [x] `deploy/comicsol-studio.service`: invokes `/usr/local/bin/comicsol-studio` directly
+- [x] `.github/workflows/ci.yml`: zero `setup-python`, zero `pip`, explicit zero-Python gate, Docker smoke test, `cargo-audit`
+- [x] `.github/workflows/pages.yml`: zero `setup-python`, uses `comicsol-studio pages-record` + `pages-build`
+- [x] `git ls-files '*.py' 'pyproject.toml' 'requirements*.txt'` returns empty (verified by `repository_contains_zero_python_implementation_files` test & CI)
+- [x] `docker run --rm --entrypoint sh comicsol-studio:rust-test -c 'command -v python || command -v python3 || command -v pip || command -v pip3'` returns non-zero (confirmed zero Python in container)
