@@ -42,21 +42,14 @@ def png_bytes(width: int, height: int, seed: int = 1, *, mode: str = "RGB") -> b
 
 
 def starter_documents(starter_id: str = "dialogue-two-page") -> dict[str, Any]:
-    starter = engine.module("starter_templates").load_starter(
-        engine.module("comic_sol").TEMPLATES, starter_id
-    )
-    return {
-        "storyPlan": starter.story_plan,
-        "characterBible": starter.character_bible,
-        "storyboard": starter.storyboard,
-    }
+    return engine.starter_documents(starter_id)
 
 
 class StudioClient:
     """A TestClient that carries the CSRF token and the current revision."""
 
     def __init__(self, providers: Providers | None = None) -> None:
-        self.data_root = Path(tempfile.mkdtemp(prefix="comicsol-studio-test-"))
+        self.data_root = Path(tempfile.mkdtemp(prefix="comicsol-studio-test-")).resolve()
         self.config = StudioConfig(data_root=self.data_root)
         self.app = create_app(self.config, providers=providers or Providers())
         self.http = TestClient(self.app, base_url=BASE_URL)

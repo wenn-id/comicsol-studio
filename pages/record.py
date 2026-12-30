@@ -64,7 +64,7 @@ class Recorder:
         self.art: dict[str, str] = {}
         page_evidence = sample / "qa" / "pages.json"
         self.page_evidence = json.loads(page_evidence.read_text(encoding="utf-8")) if page_evidence.exists() else PAGE_EVIDENCE
-        self.data_root = Path(tempfile.mkdtemp(prefix="comicsol-pages-record-"))
+        self.data_root = Path(tempfile.mkdtemp(prefix="comicsol-pages-record-")).resolve()
         self.app = create_app(StudioConfig(data_root=self.data_root), providers=Providers())
         self.http = TestClient(self.app, base_url=BASE_URL)
         session = self.http.get("/api/session")

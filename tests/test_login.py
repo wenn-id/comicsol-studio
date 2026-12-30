@@ -24,7 +24,7 @@ ORIGIN = "https://studio.comicsol.com"
 class LoginTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
-        self.root = Path(self.temp.name)
+        self.root = Path(self.temp.name).resolve()
         Login(self.root).set_credentials("owner", PASSWORD)
         self.app = create_app(StudioConfig(data_root=self.root, public_origin=ORIGIN))
         self.client = TestClient(self.app, base_url=ORIGIN, follow_redirects=False)
@@ -151,10 +151,11 @@ class LoginTests(unittest.TestCase):
 class LoginSetupTests(unittest.TestCase):
     def test_first_credentials_protect_an_already_running_local_app(self):
         with tempfile.TemporaryDirectory() as root:
-            app = create_app(StudioConfig(data_root=Path(root)))
+            resolved = Path(root).resolve()
+            app = create_app(StudioConfig(data_root=resolved))
             with TestClient(app, base_url="http://127.0.0.1:8766", follow_redirects=False) as client:
                 self.assertEqual(200, client.get("/api/session").status_code)
-                login = Login(Path(root))
+                login = Login(resolved)
                 login.set_credentials("owner", PASSWORD)
                 for path in ("/api/session", "/api/projects", "/api/projects/x/files/page.png"):
                     self.assertEqual(401, client.get(path).status_code)
@@ -166,11 +167,11 @@ class LoginSetupTests(unittest.TestCase):
 
     def test_public_origin_fails_closed_without_credentials(self):
         with tempfile.TemporaryDirectory() as root, self.assertRaises(ConfigError):
-            create_app(StudioConfig(data_root=Path(root), public_origin=ORIGIN))
+            create_app(StudioConfig(data_root=Path(root).resolve(), public_origin=ORIGIN))
 
     def test_local_mode_remains_available_without_credentials(self):
         with tempfile.TemporaryDirectory() as root:
-            app = create_app(StudioConfig(data_root=Path(root)))
+            app = create_app(StudioConfig(data_root=Path(root).resolve()))
             with TestClient(app, base_url="http://127.0.0.1:8766") as client:
                 self.assertEqual(200, client.get("/api/session").status_code)
 
