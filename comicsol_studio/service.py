@@ -77,6 +77,7 @@ class Studio:
 
     def close(self) -> None:
         self._executor.shutdown(wait=False, cancel_futures=True)
+        engine.close_data_root(self.config.data_root)
 
     # ------------------------------------------------------------------ #
     # Registry and revisions
@@ -142,10 +143,11 @@ class Studio:
             except (ValueError, TypeError) as error:
                 raise invalid("The engine refused this action.", (str(error),)) from error
             finally:
+                self._snapshots.pop(project_id, None)
                 self._sync(project_id, root)
 
     def _register(self, root: Path, title: str, project_id: str, key: str | None) -> str:
-        storage_name = root.relative_to(self.config.projects_root).as_posix()
+        storage_name = root.resolve().relative_to(self.config.projects_root.resolve()).as_posix()
         now = _now()
         with self.store.transaction() as db:
             if key is not None:
