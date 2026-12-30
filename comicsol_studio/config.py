@@ -11,6 +11,9 @@ from urllib.parse import urlsplit
 
 DATA_ROOT_VAR = "COMICSOL_STUDIO_DATA_ROOT"
 PUBLIC_ORIGIN_VAR = "COMICSOL_STUDIO_PUBLIC_ORIGIN"
+HOST_VAR = "COMICSOL_STUDIO_HOST"
+PORT_VAR = "COMICSOL_STUDIO_PORT"
+ALLOW_BRIDGE_BIND_VAR = "COMICSOL_STUDIO_ALLOW_BRIDGE_BIND"
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8766
 
@@ -86,11 +89,12 @@ class StudioConfig:
     port: int = DEFAULT_PORT
     keys: ProviderKeys = field(default_factory=ProviderKeys)
     public_origin: str | None = None
+    allow_non_loopback: bool = False
 
     def __post_init__(self) -> None:
         if not self.data_root.is_absolute():
             raise ConfigError(f"{DATA_ROOT_VAR} must be an absolute path")
-        if not is_loopback(self.host):
+        if not self.allow_non_loopback and not is_loopback(self.host):
             raise ConfigError("Studio serves loopback addresses only")
         if not 0 < self.port < 65536:
             raise ConfigError("port must be between 1 and 65535")
@@ -116,16 +120,34 @@ class StudioConfig:
         environ: Mapping[str, str],
         *,
         data_root: str | None = None,
-        port: int = DEFAULT_PORT,
+        port: int | None = None,
     ) -> StudioConfig:
         raw = data_root or environ.get(DATA_ROOT_VAR, "")
         if not raw:
             raise ConfigError(f"set {DATA_ROOT_VAR} or pass --data-root")
+        resolved_port = port
+        if resolved_port is None:
+            raw_port = environ.get(PORT_VAR, "").strip()
+            if raw_port:
+                try:
+                    resolved_port = int(raw_port)
+                except ValueError as error:
+                    raise ConfigError(f"{PORT_VAR} must be an integer") from error
+            else:
+                resolved_port = DEFAULT_PORT
+        allow_bridge = environ.get(ALLOW_BRIDGE_BIND_VAR, "").strip().lower() in {
+            "1",
+            "true",
+            "yes",
+        }
+        host = environ.get(HOST_VAR, "").strip() or DEFAULT_HOST
         return cls(
             data_root=Path(raw),
-            port=port,
+            host=host,
+            port=resolved_port,
             keys=ProviderKeys.from_env(environ),
             public_origin=environ.get(PUBLIC_ORIGIN_VAR, "").strip() or None,
+            allow_non_loopback=allow_bridge,
         )
 
     @property

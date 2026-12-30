@@ -10,7 +10,6 @@ requires-python = ">=3.11"
 license = "MIT"
 authors = [{ name = "Alwan Juliawan" }]
 dependencies = [
-    "comic-sol @ git+https://github.com/wenn-id/comicsol@af928041e02cfc2b370f4ff5f001629a11964250",
     "anthropic==1.12.1",
     "fastapi==0.141.1",
     "httpx==0.28.1",

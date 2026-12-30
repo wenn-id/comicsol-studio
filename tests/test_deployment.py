@@ -25,9 +25,10 @@ class ProductionTests(unittest.TestCase):
 
     def test_https_host_csrf_and_secure_cookie(self):
         with tempfile.TemporaryDirectory() as temp:
-            login = Login(Path(temp))
+            resolved = Path(temp).resolve()
+            login = Login(resolved)
             login.set_credentials("owner", "a-test-password-123")
-            app = create_app(StudioConfig(data_root=Path(temp), public_origin="https://studio.comicsol.com"))
+            app = create_app(StudioConfig(data_root=resolved, public_origin="https://studio.comicsol.com"))
             with TestClient(app, base_url="https://studio.comicsol.com") as client:
                 client.cookies.set(AUTH_COOKIE, login.authenticate("owner", "a-test-password-123"))
                 response = client.get("/api/session")

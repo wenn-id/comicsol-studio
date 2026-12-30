@@ -5,7 +5,6 @@ from __future__ import annotations
 import ast
 import fnmatch
 import io
-import re
 import tempfile
 import tomllib
 import unittest
@@ -188,17 +187,12 @@ class IndependenceTests(unittest.TestCase):
 
     def test_engine_is_reached_only_through_the_bridge_and_public_names(self) -> None:
         for path, source in self.python_sources().items():
-            if path.name == "engine.py":
-                continue
             with self.subTest(file=path.name):
                 self.assertNotIn("comic_sol_product", source)
-        bridge = (PACKAGE / "engine.py").read_text(encoding="utf-8")
-        private = re.findall(r'module\("[a-z_]+"\)\._[a-z]', bridge)
-        self.assertEqual([], private)
-        for line in bridge.splitlines():
-            match = re.search(r"\b(comic_sol|validation|character_identity|character_quality|"
-                              r"project_io|repair_strategy|quality_records|core|page_quality)\._[a-z]", line)
-            self.assertIsNone(match, line)
+            if path.name not in {"engine.py", "native_client.py"}:
+                with self.subTest(file=path.name):
+                    self.assertNotIn("native_client", source)
+                    self.assertNotIn("COMIC_SOL_BIN", source)
 
     def test_package_data_declares_every_web_file(self) -> None:
         project = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))

@@ -24,7 +24,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         "--data-root",
         help=f"absolute directory for Studio data (defaults to ${DATA_ROOT_VAR})",
     )
-    parser.add_argument("--port", type=int, default=DEFAULT_PORT, help="loopback port")
+    parser.add_argument(
+        "--port",
+        type=int,
+        default=None,
+        help=f"loopback port (defaults to $COMICSOL_STUDIO_PORT or {DEFAULT_PORT})",
+    )
     parser.add_argument("--set-login", action="store_true",
                         help="set or reset the owner login interactively, then exit")
     args = parser.parse_args(argv)

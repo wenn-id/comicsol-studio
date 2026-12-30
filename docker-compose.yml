@@ -1,0 +1,43 @@
+services:
+  comicsol-studio:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: comicsol-studio:local
+    restart: unless-stopped
+    ports:
+      # Publish on host loopback only, matching COMICSOL_STUDIO_PORT so HostGuard
+      # accepts the browser's Host header verbatim. Never expose 0.0.0.0 directly
+      # without TLS termination and Studio owner login (--set-login).
+      - "127.0.0.1:${COMICSOL_STUDIO_PORT:-8766}:${COMICSOL_STUDIO_PORT:-8766}"
+    environment:
+      COMICSOL_STUDIO_DATA_ROOT: /var/lib/comicsol-studio
+      COMICSOL_STUDIO_HOST: 0.0.0.0
+      COMICSOL_STUDIO_ALLOW_BRIDGE_BIND: "1"
+      COMICSOL_STUDIO_PORT: "${COMICSOL_STUDIO_PORT:-8766}"
+      # Optional: set COMICSOL_STUDIO_PUBLIC_ORIGIN (requires --set-login first)
+      # COMICSOL_STUDIO_PUBLIC_ORIGIN: https://studio.comicsol.com
+      # Optional provider keys (never commit secrets):
+      # OPENAI_API_KEY: ""
+      # ANTHROPIC_API_KEY: ""
+    volumes:
+      - comicsol_studio_data:/var/lib/comicsol-studio
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import os,urllib.request,sys;port=os.environ.get('COMICSOL_STUDIO_PORT','8766');sys.exit(0 if urllib.request.urlopen(f'http://127.0.0.1:{port}/healthz',timeout=4).status==200 else 1)",
+        ]
+      interval: 30s
+      timeout: 5s
+      start_period: 15s
+      retries: 3
+
+volumes:
+  comicsol_studio_data:
