@@ -30,7 +30,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 40
     steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
       - name: Read the pinned Comic Sol engine commit
@@ -40,7 +40,7 @@ jobs:
           test -n "$sha"
           echo "sha=$sha" >> "$GITHUB_OUTPUT"
       - name: Check out the pinned Comic Sol engine
-        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           repository: wenn-id/comicsol
           ref: ${{ steps.engine.outputs.sha }}
@@ -74,7 +74,7 @@ jobs:
           echo "COMIC_SOL_BIN=$GITHUB_WORKSPACE/.engine-bin/comic-sol" >> "$GITHUB_ENV"
       - name: Remove engine checkout so recording uses only the built binary
         run: rm -rf .engine .blood-tools blood.sha blood-0.0.26-linux-x86_64.tar.gz
-      - uses: actions/setup-node@39370e3970a6d050c480ffad7ff0ed4d3f43af7e # v4.1.0
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: "22"
       - name: Build Rust Comic Sol Studio
@@ -114,4 +114,4 @@ jobs:
       url: ${{ steps.deployment.outputs.page_url }}
     steps:
       - id: deployment
-        uses: actions/deploy-pages@d6db90164ac5ed86f2b6aed7e0febac09340c679 # v4.0.5
+        uses: actions/deploy-pages@d6db90164ac5ed86f2b6aed7e0febac5b3c0c03e # v4
