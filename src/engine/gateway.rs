@@ -11,13 +11,14 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use chrono::Utc;
 use rand::RngCore;
 use rand::rngs::OsRng;
 use regex::Regex;
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use tempfile::TempDir;
+use time::OffsetDateTime;
+use time::format_description::well_known::Rfc3339;
 use walkdir::WalkDir;
 
 use crate::engine::client::{NativeClient, client_for, probe_binary, resolve_binary, run_cli};
@@ -74,7 +75,11 @@ fn is_accepted_decision(decision: &str) -> bool {
 }
 
 pub fn utc_now() -> String {
-    Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string()
+    let now = OffsetDateTime::now_utc();
+    let truncated = now.replace_nanosecond(0).unwrap_or(now);
+    truncated
+        .format(&Rfc3339)
+        .unwrap_or_else(|_| "1970-01-01T00:00:00Z".to_string())
 }
 
 fn studio_meta_cache() -> &'static Mutex<Option<Value>> {
