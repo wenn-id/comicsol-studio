@@ -1,10 +1,8 @@
 name: pages-preview
 
 # Builds the GitHub Pages preview: the real landing page and console with a DEMO layer
-# that replays a session recorded against the real Studio and the pinned native engine.
-#
-# Every run uploads the built site as the "studio-pages-preview" artifact for review;
-# runs on main also deploy it to GitHub Pages. See README "Pages preview".
+# that replays a session recorded against the real Rust Studio and the pinned native engine.
+# Zero Python is required.
 
 on:
   push:
@@ -12,9 +10,11 @@ on:
   pull_request:
     paths:
       - "ENGINE_COMMIT"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "src/**"
+      - "web/**"
       - "pages/**"
-      - "comicsol_studio/**"
-      - "pyproject.toml"
       - ".github/workflows/pages.yml"
   workflow_dispatch:
 
@@ -28,9 +28,9 @@ concurrency:
 jobs:
   build:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 40
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           persist-credentials: false
       - name: Read the pinned Comic Sol engine commit
@@ -40,7 +40,7 @@ jobs:
           test -n "$sha"
           echo "sha=$sha" >> "$GITHUB_OUTPUT"
       - name: Check out the pinned Comic Sol engine
-        uses: actions/checkout@v4
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           repository: wenn-id/comicsol
           ref: ${{ steps.engine.outputs.sha }}
@@ -53,6 +53,7 @@ jobs:
         run: |
           set -euo pipefail
           rustup toolchain install 1.101.0 --profile minimal
+          rustup default 1.101.0
           curl --fail --location --retry 3 --proto '=https' --proto-redir '=https' -o "$BLOOD_ARCHIVE" "https://github.com/anomalyco/blood/releases/download/v0.0.26/${BLOOD_ARCHIVE}"
           echo "${BLOOD_SHA256}  ${BLOOD_ARCHIVE}" > blood.sha
           sha256sum -c blood.sha
@@ -73,30 +74,31 @@ jobs:
           echo "COMIC_SOL_BIN=$GITHUB_WORKSPACE/.engine-bin/comic-sol" >> "$GITHUB_ENV"
       - name: Remove engine checkout so recording uses only the built binary
         run: rm -rf .engine .blood-tools blood.sha blood-0.0.26-linux-x86_64.tar.gz
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.11"
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@39370e3970a6d050c480ffad7ff0ed4d3f43af7e # v4.1.0
         with:
           node-version: "22"
-      - name: Install Studio
-        run: |
-          python -m pip install --upgrade pip
-          python -m pip install .
-      - name: Record a real Studio session
-        run: python pages/record.py --sample pages/sample --out recording
-      - name: Build the preview site
+      - name: Build Rust Comic Sol Studio
+        env:
+          CARGO_TARGET_DIR: ${{ runner.temp }}/studio-target
+        run: cargo build --release --locked --bin comicsol-studio
+      - name: Record a real Studio session (zero Python)
+        env:
+          CARGO_TARGET_DIR: ${{ runner.temp }}/studio-target
+        run: "$CARGO_TARGET_DIR/release/comicsol-studio" pages-record --sample pages/sample --out recording
+      - name: Build the preview site (zero Python)
+        env:
+          CARGO_TARGET_DIR: ${{ runner.temp }}/studio-target
         run: |
           node --check pages/demo/mock.js
-          python pages/build.py --recording recording --out _site --base "/${{ github.event.repository.name }}/"
-      - uses: actions/upload-artifact@v4
+          "$CARGO_TARGET_DIR/release/comicsol-studio" pages-build --recording recording --out _site --base "/${{ github.event.repository.name }}/"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: studio-pages-preview
           path: _site
           include-hidden-files: true
           retention-days: 14
       - if: github.ref == 'refs/heads/main'
-        uses: actions/upload-pages-artifact@v3
+        uses: actions/upload-pages-artifact@56afc609e74202658d3ffba0e8f6dda462b719fa # v3.0.1
         with:
           path: _site
 
@@ -112,4 +114,4 @@ jobs:
       url: ${{ steps.deployment.outputs.page_url }}
     steps:
       - id: deployment
-        uses: actions/deploy-pages@v4
+        uses: actions/deploy-pages@d6db90164ac5ed86f2b6aed7e0febac09340c679 # v4.0.5

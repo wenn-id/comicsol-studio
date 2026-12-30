@@ -2,7 +2,7 @@
 node_modules/
 _site/
 recording/
-engine/
+/engine/
 public_site/
 
 .env

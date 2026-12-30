@@ -15,28 +15,26 @@ services:
       COMICSOL_STUDIO_HOST: 0.0.0.0
       COMICSOL_STUDIO_ALLOW_BRIDGE_BIND: "1"
       COMICSOL_STUDIO_PORT: "${COMICSOL_STUDIO_PORT:-8766}"
+      RUST_LOG: "${RUST_LOG:-info}"
       # Optional: set COMICSOL_STUDIO_PUBLIC_ORIGIN (requires --set-login first)
       # COMICSOL_STUDIO_PUBLIC_ORIGIN: https://studio.comicsol.com
-      # Optional provider keys (never commit secrets):
-      # OPENAI_API_KEY: ""
-      # ANTHROPIC_API_KEY: ""
+      # Optional provider keys (set in .env, never commit secrets):
+      # OPENAI_API_KEY: "${OPENAI_API_KEY:-}"
+      # ANTHROPIC_API_KEY: "${ANTHROPIC_API_KEY:-}"
     volumes:
       - comicsol_studio_data:/var/lib/comicsol-studio
     security_opt:
       - no-new-privileges:true
     cap_drop:
       - ALL
+    pids_limit: 256
+    mem_limit: 2g
+    cpus: 2.0
     healthcheck:
-      test:
-        [
-          "CMD",
-          "python",
-          "-c",
-          "import os,urllib.request,sys;port=os.environ.get('COMICSOL_STUDIO_PORT','8766');sys.exit(0 if urllib.request.urlopen(f'http://127.0.0.1:{port}/healthz',timeout=4).status==200 else 1)",
-        ]
+      test: ["CMD", "/usr/local/bin/comicsol-studio", "healthcheck"]
       interval: 30s
       timeout: 5s
-      start_period: 15s
+      start_period: 10s
       retries: 3
 
 volumes:
