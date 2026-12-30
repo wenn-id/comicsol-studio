@@ -43,11 +43,17 @@ not to the source checkout or the Python runtime.
 Create `/etc/comicsol-studio/environment` (mode 600, root-owned) with:
 
 ```dotenv
+COMIC_SOL_BIN=/usr/local/bin/comic-sol
 COMICSOL_STUDIO_PUBLIC_ORIGIN=https://studio.comicsol.com
 # Optional, keep provider secrets on the VPS only:
 # OPENAI_API_KEY=...
 # ANTHROPIC_API_KEY=...
 ```
+
+Install the pinned native `comic-sol` binary (built from `wenn-id/comicsol` at
+`ENGINE_COMMIT`) at `/usr/local/bin/comic-sol` (mode `0755`). For containerized
+deployment with Docker Compose, see
+[container deployment instructions](../docs/container-deployment.md).
 
 Install the unit and start Studio:
 

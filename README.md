@@ -16,17 +16,20 @@ preview runs at <https://wenn-id.github.io/comicsol-studio/> (see
 
 ## Run it
 
-Python 3.11 and Node.js (Node runs the browser-module tests only).
+Python 3.11+, the native `comic-sol` binary (pinned in `ENGINE_COMMIT` at
+`407bf3aef08b34c2cb6c2fc866b8982658558de1`, engine `2.0.0rc6`), and Node.js
+(Node runs the browser-module tests only).
 
 ```bash
 python -m venv .venv
 .venv/bin/python -m pip install -e .
-.venv/bin/python -m comicsol_studio --data-root /absolute/path/for/studio-data
+COMIC_SOL_BIN=/path/to/comic-sol .venv/bin/python -m comicsol_studio --data-root /absolute/path/for/studio-data
 ```
 
-On Windows use `.venv\Scripts\python.exe`. `pip install` pulls the engine from
-`wenn-id/comicsol` at the commit pinned in `pyproject.toml` (`af928041e02cfc2b370f4ff5f001629a11964250`, engine
-`2.0.0rc6`). After installing, `comicsol-studio` is also on the path.
+On Windows use `.venv\Scripts\python.exe`. Studio resolves the native `comic-sol`
+binary from `COMIC_SOL_BIN` or `PATH` and fails closed if it is absent; there is no
+Python `comic-sol` engine dependency. After installing, `comicsol-studio` is also on
+the path. For container deployment, see [docs/container-deployment.md](docs/container-deployment.md).
 
 Open `http://127.0.0.1:8766/` for the landing page or `http://127.0.0.1:8766/studio/` for
 the console. Studio binds loopback only.
@@ -137,14 +140,14 @@ browser                         comicsol_studio (one process)              Comic
                                 service.py   projects, revisions, runs
                                 store.py     SQLite: projects, runs, events
                                 providers/   Claude, OpenAI (optional)
-                                engine.py    the only engine boundary  --->  comic_sol_product.engine
+                                engine.py    the only engine boundary  --->  comic-sol (native Rust+Blood)
 ```
 
-- `engine.py` drives the engine the way its documented agent workflow does: Studio writes
-  the canonical plan documents and prompts through the engine's own `ProjectTransaction`,
-  then calls public engine functions to validate, transition, prepare handoff jobs, accept
-  rasters, normalize, letter, compose, record page QA, finalize, and move archives. No
-  private engine name is used, and a test enforces it.
+- `engine.py` and `native_client.py` drive the pinned native `comic-sol` binary through
+  its persistent `comic-sol studio --root` NDJSON gateway (spawned lazily per data root)
+  and bounded `comic-sol --json` CLI commands to validate, transition, prepare handoff
+  jobs, accept rasters, normalize, letter, compose, record page QA, finalize, and move
+  archives. No Python engine package is imported, and a test enforces it.
 - Every project write carries the revision the creator saw. A fingerprint of the project's
   files is compared on every read, so a change made outside Studio (an agent, the engine
   CLI) advances the revision and the stale browser gets a conflict instead of overwriting.
