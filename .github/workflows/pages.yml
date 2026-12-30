@@ -84,7 +84,8 @@ jobs:
       - name: Record a real Studio session (zero Python)
         env:
           CARGO_TARGET_DIR: ${{ runner.temp }}/studio-target
-        run: "$CARGO_TARGET_DIR/release/comicsol-studio" pages-record --sample pages/sample --out recording
+        run: |
+          "$CARGO_TARGET_DIR/release/comicsol-studio" pages-record --sample pages/sample --out recording
       - name: Build the preview site (zero Python)
         env:
           CARGO_TARGET_DIR: ${{ runner.temp }}/studio-target
