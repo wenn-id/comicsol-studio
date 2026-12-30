@@ -4,15 +4,16 @@
 //! PBKDF2-HMAC-SHA256 (600,000 iterations, 16-byte hex salt), SHA-256 hex session hashes.
 
 use std::fs::{self, OpenOptions};
+use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use pbkdf2::pbkdf2_hmac;
 use rand::RngCore;
 use rand::rngs::OsRng;
+use ring::pbkdf2;
 use rusqlite::{Connection, OptionalExtension, params};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
@@ -42,7 +43,14 @@ fn derive_password(password: &str, salt_hex: &str) -> Result<String, LoginError>
     let salt = hex::decode(salt_hex)
         .map_err(|_| LoginError::Database("invalid hex salt in login database".to_string()))?;
     let mut out = [0u8; 32];
-    pbkdf2_hmac::<Sha256>(password.as_bytes(), &salt, PASSWORD_ITERATIONS, &mut out);
+    let iterations = NonZeroU32::new(PASSWORD_ITERATIONS).expect("non-zero iterations");
+    pbkdf2::derive(
+        pbkdf2::PBKDF2_HMAC_SHA256,
+        iterations,
+        &salt,
+        password.as_bytes(),
+        &mut out,
+    );
     Ok(hex::encode(out))
 }
 

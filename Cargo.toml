@@ -25,10 +25,10 @@ http = "1"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
 mime_guess = "2"
 parking_lot = "0.12"
-pbkdf2 = { version = "0.12", default-features = false, features = ["hmac"] }
 rand = "0.8"
 regex = "1"
 reqwest = { version = "0.12", default-features = false, features = ["json", "multipart", "stream", "rustls-tls"] }
+ring = "0.17"
 rpassword = "7"
 rusqlite = { version = "0.34", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
@@ -50,6 +50,15 @@ walkdir = "2"
 http-body-util = "0.1"
 png = "0.17"
 reqwest = { version = "0.12", default-features = false, features = ["json", "multipart", "cookies", "rustls-tls"] }
+
+[profile.dev.package.image]
+opt-level = 2
+
+[profile.dev.package.image-webp]
+opt-level = 3
+
+[profile.dev.package.flate2]
+opt-level = 2
 
 [profile.release]
 lto = "thin"

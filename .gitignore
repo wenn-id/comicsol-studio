@@ -1,15 +1,10 @@
-__pycache__/
-*.py[cod]
-*.egg-info/
-build/
-dist/
-.venv/
-.ruff_cache/
+/target/
+node_modules/
 _site/
 recording/
 engine/
+public_site/
 
 .env
 .env.*
 !.env.example
-public_site/
