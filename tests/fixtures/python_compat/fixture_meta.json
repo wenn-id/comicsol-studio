@@ -1,0 +1,11 @@
+{
+  "project_id": "af22c08b264b865569d3ddf9",
+  "project_title": "First Leaf",
+  "project_revision": 1,
+  "idempotency_key": "11111111-2222-4333-8444-555555555555",
+  "csrf_token": "-NtLYprvNFBVOVMQ5VeiMWR3wM55msep.f6328d3510e141639316538a3a8a94b6a263e7eaf526ca17df34c05e8be309e0",
+  "username": "owner",
+  "password": "a-test-password-123",
+  "session_token": "mdh7LPJiX7tlKkQYSru_zs-0ojf8u_hVCtXkNKje_kg",
+  "run_id": "aabbccddeeff001122334455"
+}

@@ -1,0 +1,23 @@
+Comic panel p01-01 for "First Leaf", page 1, panel 1.
+Style: original high-contrast manga/anime with expressive ink-like linework and restrained color accents.
+Scene: an apartment rooftop garden, dawn. Continuity anchor: weathered concrete planters under a pale dawn sky.
+Beat: A small act of protection turns the rooftop into a place of hope.
+Shot: wide environmental portrait.
+Composition: Ilya and the shoot on the lower-right third with open dawn sky above.
+Action: Ilya cups both red-gloved hands around a bright green shoot as dawn reaches the rooftop.
+Expression: quiet wonder.
+Lighting: soft gold dawn rim light.
+Keep exactly: ilya:red gardening gloves; rooftop-dawn:weathered concrete planters under a pale dawn sky.
+IDENTITY LOCK (character-identity-pack 1.0)
+- ilya
+  immutable: slender figure with rolled sleeves; long face with soft dark eyes; short wind-tossed curls
+  invariants: patched green overshirt; red gardening gloves
+  proportions: slender figure with rolled sleeves
+  wardrobe: patched green overshirt and charcoal trousers
+  accessories: small metal watering can
+  palette: sage green; warm gray; brick red
+  avoid: logos; generated text
+  reference views: canonical=references/characters/ilya.png
+Draw no sound effects.
+Keep calm, uncluttered space for lettering near: top-left.
+Do not draw: speech bubbles, dialogue, captions, lettering, logos, signatures, watermarks, generated text, watermark.

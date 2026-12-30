@@ -1,0 +1,64 @@
+{
+  "artifacts": {
+    "character_bible": {
+      "path": "plan/character-bible.json",
+      "sha256": "ee46dcfa66d4c44ed0f974b31175eb59ef8fca2aa4472858b43ec37683f6645c"
+    },
+    "story_plan": {
+      "path": "plan/story-plan.json",
+      "sha256": "1741fc09256e545332bfe7f8266c5b12a22e9b8e4d597e7e7114da4888faa631"
+    },
+    "storyboard": {
+      "path": "plan/storyboard.json",
+      "sha256": "93c7a28c9036f79d8d9c0afe044a19a08d3e543e821f24cf795b541df3ede635"
+    }
+  },
+  "blocked_from": null,
+  "blocked_reason": null,
+  "capability": {
+    "detected_at": null,
+    "name": null,
+    "status": "not_checked",
+    "supports_dimensions": false,
+    "supports_reference_images": false
+  },
+  "created_at": "2026-12-30T17:31:08Z",
+  "handoff": {
+    "contract_version": "1.0",
+    "locked_scope_sha256": null,
+    "manifest_path": null
+  },
+  "input": {
+    "language": "en",
+    "mode": "short_prompt",
+    "request_path": "source/request.json",
+    "source_path": "source/input.txt",
+    "source_sha256": "91623bdad74929aab97d3f45e8a7c4889be9b3edd5cc609b8645fa155ee5b0a1"
+  },
+  "panels": [
+    "p01-01"
+  ],
+  "project_id": "first-leaf",
+  "schema_version": "1.1",
+  "settings": {
+    "max_panel_retries": 2,
+    "page_count": 1,
+    "page_height": 2400,
+    "page_width": 1600,
+    "panel_count": 1,
+    "reading_direction": "ltr",
+    "style_anchor": "original high-contrast manga/anime; expressive ink-like linework; restrained color accents"
+  },
+  "stage_versions": {
+    "composition": "1",
+    "export": "1",
+    "generation": "1",
+    "lettering": "3",
+    "planning": "1",
+    "storyboard": "1"
+  },
+  "status": "STORYBOARDED",
+  "title": "First Leaf",
+  "updated_at": "2026-12-30T17:31:08Z",
+  "warnings": []
+}

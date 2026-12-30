@@ -1,0 +1,6 @@
+{"details":{"project_id":"first-leaf","source_path":"source/input.txt","source_sha256":"91623bdad74929aab97d3f45e8a7c4889be9b3edd5cc609b8645fa155ee5b0a1"},"event":"project.created","timestamp":"2026-12-30T17:31:08Z"}
+{"details":{"action":"planning"},"event":"stage.recorded","timestamp":"2026-12-30T17:31:08Z"}
+{"details":{"from":"INIT","to":"PLANNED","warning_present":false},"event":"project.transitioned","timestamp":"2026-12-30T17:31:08Z"}
+{"details":{"from":"PLANNED","to":"SCRIPTED","warning_present":false},"event":"project.transitioned","timestamp":"2026-12-30T17:31:08Z"}
+{"details":{"action":"storyboard"},"event":"stage.recorded","timestamp":"2026-12-30T17:31:08Z"}
+{"details":{"from":"SCRIPTED","to":"STORYBOARDED","warning_present":false},"event":"project.transitioned","timestamp":"2026-12-30T17:31:08Z"}
