@@ -8,6 +8,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   test:
     name: ${{ matrix.os }}
@@ -26,6 +30,8 @@ jobs:
             blood_sha256: 99ce754484151e748bb0a02d67c5e2889c25ba56f1b1a805a28bc4d96d3f3cbb
     runs-on: ${{ matrix.os }}
     timeout-minutes: 40
+    env:
+      CARGO_INCREMENTAL: "0"
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -43,22 +49,36 @@ jobs:
           sha="$(grep -E '^[0-9a-f]{40}$' ENGINE_COMMIT)"
           test -n "$sha"
           echo "sha=$sha" >> "$GITHUB_OUTPUT"
+      - name: Install pinned Rust toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup toolchain install 1.101.0 --profile minimal --component rustfmt --component clippy
+          rustup default 1.101.0
+      - name: Cache Rust dependencies and target artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Cache pinned Comic Sol release binary
+        id: engine-cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .engine-bin
+          key: ${{ runner.os }}-comic-sol-release-${{ steps.engine.outputs.sha }}
       - name: Check out the pinned Comic Sol engine
+        if: steps.engine-cache.outputs.cache-hit != 'true'
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           repository: wenn-id/comicsol
           ref: ${{ steps.engine.outputs.sha }}
           path: .engine
           persist-credentials: false
-      - name: Install pinned Rust and Blood toolchains
+      - name: Install Blood toolchain
+        if: steps.engine-cache.outputs.cache-hit != 'true'
         shell: bash
         env:
           BLOOD_ARCHIVE: ${{ matrix.blood_archive }}
           BLOOD_SHA256: ${{ matrix.blood_sha256 }}
         run: |
           set -euo pipefail
-          rustup toolchain install 1.101.0 --profile minimal --component rustfmt --component clippy
-          rustup default 1.101.0
           curl --fail --location --retry 3 --proto '=https' --proto-redir '=https' -o "$BLOOD_ARCHIVE" "https://github.com/anomalyco/blood/releases/download/v0.0.26/${BLOOD_ARCHIVE}"
           echo "${BLOOD_SHA256}  ${BLOOD_ARCHIVE}" > blood.sha
           if [[ "$RUNNER_OS" == macOS ]]; then shasum -a 256 -c blood.sha; else sha256sum -c blood.sha; fi
@@ -73,25 +93,34 @@ jobs:
             test -x "$blood_bin"
             dirname "$blood_bin" >> "$GITHUB_PATH"
           fi
-      - name: Build the native Comic Sol engine
+      - name: Build the native Comic Sol engine (release)
+        if: steps.engine-cache.outputs.cache-hit != 'true'
         shell: bash
         env:
           CARGO_TARGET_DIR: ${{ runner.temp }}/comic-sol-target
         run: |
           set -euo pipefail
           cd .engine/rust/status
-          cargo build --locked --bin comic-sol
+          cargo build --release --locked --bin comic-sol
           mkdir -p "$GITHUB_WORKSPACE/.engine-bin"
-          cp "$CARGO_TARGET_DIR/debug/comic-sol" "$GITHUB_WORKSPACE/.engine-bin/" 2>/dev/null || cp "$CARGO_TARGET_DIR/debug/comic-sol.exe" "$GITHUB_WORKSPACE/.engine-bin/"
-          if [[ "$RUNNER_OS" == Windows ]]; then
-            engine_bin="$(cygpath -w "$GITHUB_WORKSPACE/.engine-bin/comic-sol.exe")"
-          else
-            engine_bin="$GITHUB_WORKSPACE/.engine-bin/comic-sol"
-          fi
-          echo "COMIC_SOL_BIN=$engine_bin" >> "$GITHUB_ENV"
+          cp "$CARGO_TARGET_DIR/release/comic-sol" "$GITHUB_WORKSPACE/.engine-bin/" 2>/dev/null || cp "$CARGO_TARGET_DIR/release/comic-sol.exe" "$GITHUB_WORKSPACE/.engine-bin/"
       - name: Remove engine checkout so tests use only the built binary
+        if: steps.engine-cache.outputs.cache-hit != 'true'
         shell: bash
         run: rm -rf .engine .blood-tools blood.sha "${{ matrix.blood_archive }}"
+      - name: Export COMIC_SOL_BIN
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            engine_bin="$(cygpath -w "$GITHUB_WORKSPACE/.engine-bin/comic-sol.exe")"
+            test -f "$GITHUB_WORKSPACE/.engine-bin/comic-sol.exe"
+          else
+            chmod 0755 "$GITHUB_WORKSPACE/.engine-bin/comic-sol"
+            engine_bin="$GITHUB_WORKSPACE/.engine-bin/comic-sol"
+            test -x "$engine_bin"
+          fi
+          echo "COMIC_SOL_BIN=$engine_bin" >> "$GITHUB_ENV"
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: "22"
@@ -100,18 +129,12 @@ jobs:
         run: cargo fmt --all --check
       - name: Rust clippy check
         shell: bash
-        env:
-          CARGO_TARGET_DIR: ${{ runner.temp }}/studio-target
         run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
       - name: Run Rust and browser-module test suite
         shell: bash
-        env:
-          CARGO_TARGET_DIR: ${{ runner.temp }}/studio-target
         run: cargo test --workspace --all-features --locked
       - name: Build release binary
         shell: bash
-        env:
-          CARGO_TARGET_DIR: ${{ runner.temp }}/studio-target
         run: cargo build --workspace --release --locked
 
   docker-smoke:
@@ -128,7 +151,14 @@ jobs:
           sha="$(grep -E '^[0-9a-f]{40}$' ENGINE_COMMIT)"
           test -n "$sha"
           echo "sha=$sha" >> "$GITHUB_OUTPUT"
+      - name: Cache pinned Comic Sol release binary
+        id: engine-cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .engine-bin
+          key: ${{ runner.os }}-comic-sol-release-${{ steps.engine.outputs.sha }}
       - name: Check out the pinned Comic Sol engine
+        if: steps.engine-cache.outputs.cache-hit != 'true'
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           repository: wenn-id/comicsol
@@ -136,6 +166,7 @@ jobs:
           path: .engine
           persist-credentials: false
       - name: Build pinned native engine for Linux container
+        if: steps.engine-cache.outputs.cache-hit != 'true'
         env:
           BLOOD_ARCHIVE: blood-0.0.26-linux-x86_64.tar.gz
           BLOOD_SHA256: 48d8559540831112ae35d5699db990eec5176566eee8e3ac29505fd34e62c1e6
@@ -152,14 +183,30 @@ jobs:
           blood_bin=$(find "$PWD/.blood-tools" -name blood -type f -print -quit)
           export PATH="$(dirname "$blood_bin"):$PATH"
           (cd .engine/rust/status && cargo build --release --locked --bin comic-sol)
-          mkdir -p engine
-          cp "$CARGO_TARGET_DIR/release/comic-sol" engine/comic-sol
-          chmod 0755 engine/comic-sol
+          mkdir -p .engine-bin
+          cp "$CARGO_TARGET_DIR/release/comic-sol" .engine-bin/comic-sol
+          chmod 0755 .engine-bin/comic-sol
           rm -rf .engine .blood-tools blood.sha "$BLOOD_ARCHIVE"
-      - name: Build Docker image and verify zero Python runtime
+      - name: Stage native engine binary for Docker build context
         run: |
           set -euo pipefail
-          docker build -t comicsol-studio:ci .
+          mkdir -p engine
+          cp .engine-bin/comic-sol engine/comic-sol
+          chmod 0755 engine/comic-sol
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - name: Build Docker image with GHA layer cache
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: Dockerfile
+          load: true
+          tags: comicsol-studio:ci
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+      - name: Verify zero Python runtime in container image
+        run: |
+          set -euo pipefail
           ! docker run --rm --entrypoint sh comicsol-studio:ci -c "command -v python || command -v python3 || command -v pip || command -v pip3"
       - name: Container runtime smoke test
         run: |
@@ -220,12 +267,18 @@ jobs:
     name: Rust dependency security audit
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    permissions:
+      contents: read
+      checks: write
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
-      - name: Install and run cargo-audit
-        run: |
-          set -euo pipefail
-          cargo install --locked cargo-audit
-          cargo audit
+      - name: Install prebuilt cargo-audit
+        uses: taiki-e/install-action@fe39cc19c8f6b1bc171c48a13a5da942d7cdecbd # v2.91.13
+        with:
+          tool: cargo-audit
+      - name: Run RustSec security audit
+        uses: rustsec/audit-check@69366f33c96575abad1ee0dba8212993eecbe998 # v2.0.0
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
