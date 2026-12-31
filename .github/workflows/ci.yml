@@ -187,6 +187,33 @@ jobs:
             -d '{"starter":"minimal-one-page"}' \
             http://127.0.0.1:18766/api/projects)
           test "$create_code" -eq 201
+          # Verify cold backup via --volumes-from archives both DBs and project data,
+          # and compose.yaml forwards documented optional .env settings.
+          docker stop studio-ci
+          mkdir -p /tmp/studio-backup-ci
+          docker run --rm --volumes-from studio-ci:ro -v /tmp/studio-backup-ci:/backup \
+            debian:trixie-slim tar -czf /backup/backup.tar.gz -C /var/lib/comicsol-studio .
+          tar -tzf /tmp/studio-backup-ci/backup.tar.gz | grep -q '^\./studio\.sqlite3$'
+          tar -tzf /tmp/studio-backup-ci/backup.tar.gz | grep -q '^\./login\.sqlite3$'
+          tar -tzf /tmp/studio-backup-ci/backup.tar.gz | grep -q '^\./projects/'
+          rm -rf /tmp/studio-backup-ci
+      - name: Verify compose.yaml forwards optional environment settings
+        run: |
+          set -euo pipefail
+          cat > /tmp/compose-ci.env <<'EOF'
+          COMICSOL_STUDIO_PORT=18766
+          COMICSOL_STUDIO_PUBLIC_ORIGIN=https://studio.example.com
+          OPENAI_API_KEY=sk-dummy-openai
+          ANTHROPIC_API_KEY=sk-ant-dummy
+          COMICSOL_STUDIO_OPENAI_IMAGE_MODEL=gpt-image-2
+          EOF
+          rendered="$(docker compose -f compose.yaml --env-file /tmp/compose-ci.env config)"
+          rm -f /tmp/compose-ci.env
+          echo "$rendered" | grep -q 'OPENAI_API_KEY: sk-dummy-openai'
+          echo "$rendered" | grep -q 'ANTHROPIC_API_KEY: sk-ant-dummy'
+          echo "$rendered" | grep -q 'COMICSOL_STUDIO_PUBLIC_ORIGIN: https://studio.example.com'
+          echo "$rendered" | grep -q 'COMICSOL_STUDIO_HOST: 0.0.0.0'
+          echo "$rendered" | grep -q '/var/lib/comicsol-studio'
 
   audit:
     name: Rust dependency security audit

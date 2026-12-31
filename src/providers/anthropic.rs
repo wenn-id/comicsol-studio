@@ -158,21 +158,35 @@ impl AnthropicText {
 
         let mut text_accum = String::new();
         let mut stop_reason: Option<String> = None;
-        let mut buffer = String::new();
+        let mut buffer: Vec<u8> = Vec::new();
         let mut stream = resp.bytes_stream();
 
         while let Some(chunk) = stream.next().await {
             let bytes = chunk
                 .map_err(|_| ProviderError("Studio could not reach Anthropic.".to_string()))?;
-            buffer.push_str(&String::from_utf8_lossy(&bytes));
-            while let Some(pos) = buffer.find('\n') {
-                let line = buffer[..pos].trim_end_matches('\r').to_string();
-                buffer.drain(..=pos);
-                process_sse_line(&line, &mut text_accum, &mut stop_reason)?;
+            buffer.extend_from_slice(&bytes);
+            while let Some(pos) = buffer.iter().position(|&b| b == b'\n') {
+                let mut raw_line: Vec<u8> = buffer.drain(..=pos).collect();
+                if raw_line.last() == Some(&b'\n') {
+                    raw_line.pop();
+                }
+                if raw_line.last() == Some(&b'\r') {
+                    raw_line.pop();
+                }
+                let line = std::str::from_utf8(&raw_line).map_err(|_| {
+                    ProviderError("Claude returned invalid UTF-8 in stream.".to_string())
+                })?;
+                process_sse_line(line, &mut text_accum, &mut stop_reason)?;
             }
         }
-        if !buffer.trim().is_empty() {
-            process_sse_line(buffer.trim(), &mut text_accum, &mut stop_reason)?;
+        if !buffer.is_empty() {
+            let line = std::str::from_utf8(&buffer).map_err(|_| {
+                ProviderError("Claude returned invalid UTF-8 in stream.".to_string())
+            })?;
+            let trimmed = line.trim();
+            if !trimmed.is_empty() {
+                process_sse_line(trimmed, &mut text_accum, &mut stop_reason)?;
+            }
         }
 
         check_stop_reason(stop_reason.as_deref())?;

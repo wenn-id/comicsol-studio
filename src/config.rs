@@ -112,6 +112,7 @@ impl ProviderKeys {
             let value = env
                 .get(var)
                 .map(|v| v.trim())
+                .filter(|v| !v.is_empty())
                 .unwrap_or(default)
                 .to_string();
             if !model_id_regex().is_match(&value) {

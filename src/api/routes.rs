@@ -14,7 +14,7 @@ use crate::auth::{CsrfTokens, Login};
 use crate::config::{ConfigError, StudioConfig};
 use crate::error::StudioError;
 use crate::middleware::security::{
-    HostGuardState, host_guard_middleware, login_guard_middleware, require_writer,
+    HostGuardState, LoginGuardState, host_guard_middleware, login_guard_middleware, require_writer,
 };
 use crate::providers::Providers;
 use crate::services::Studio;
@@ -47,7 +47,10 @@ pub fn build_app(
     providers: Option<Providers>,
 ) -> Result<(Router, AppState), ConfigError> {
     let login = Login::open(&config.data_root).map_err(|e| ConfigError::new(e.to_string()))?;
-    if config.public_origin.is_some() && !login.enabled() {
+    let login_enabled = login
+        .enabled()
+        .map_err(|e| ConfigError::new(e.to_string()))?;
+    if config.public_origin.is_some() && !login_enabled {
         return Err(ConfigError::new(
             "Set the Studio login with --set-login before enabling a public origin.",
         ));
@@ -173,10 +176,18 @@ pub fn build_app(
     let host_guard = HostGuardState {
         allowed_hosts: config.allowed_hosts(),
     };
+    let login_guard = LoginGuardState {
+        login,
+        require_session: config.public_origin.is_some(),
+    };
+
+    let login_router = Router::new()
+        .route("/login", get(handlers::show_login).post(handlers::sign_in))
+        .layer(DefaultBodyLimit::max(handlers::MAX_LOGIN_BODY_BYTES));
 
     let router = Router::new()
         .route("/healthz", get(handlers::healthz))
-        .route("/login", get(handlers::show_login).post(handlers::sign_in))
+        .merge(login_router)
         .route("/logout", post(handlers::sign_out))
         .route("/", get(handlers::landing))
         .route(CONSOLE_PATH, get(handlers::console_redirect))
@@ -186,7 +197,7 @@ pub fn build_app(
         .nest("/api", api_router)
         .layer(DefaultBodyLimit::max(16 * 1024 * 1024))
         .layer(middleware::from_fn_with_state(
-            login,
+            login_guard,
             login_guard_middleware,
         ))
         .layer(middleware::from_fn_with_state(

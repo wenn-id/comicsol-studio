@@ -11,7 +11,7 @@ use tempfile::TempDir;
 
 use comicsol_studio::api::build_app;
 use comicsol_studio::auth::{
-    AUTH_COOKIE, LOGIN_ATTEMPTS, LOGIN_WINDOW, Login, LoginError, SESSION_SECONDS,
+    AUTH_COOKIE, CSRF_COOKIE, LOGIN_ATTEMPTS, LOGIN_WINDOW, Login, LoginError, SESSION_SECONDS,
 };
 use comicsol_studio::config::{ProviderKeys, StudioConfig};
 use comicsol_studio::providers::Providers;
@@ -389,9 +389,9 @@ async fn wrong_credentials_body_limits_expiry_reset_and_rate_limit() {
     // Sessions survive restart, reject tampering, and expire.
     let (_, token) = sign_in(&srv).await;
     let restarted = Login::open(&srv.data_root).unwrap();
-    assert!(restarted.valid(&token));
-    assert!(!restarted.valid(&format!("{token}x")));
-    assert!(!restarted.valid(&"x".repeat(129)));
+    assert!(restarted.valid(&token).unwrap());
+    assert!(!restarted.valid(&format!("{token}x")).unwrap());
+    assert!(!restarted.valid(&"x".repeat(129)).unwrap());
     let future = restarted.now() + SESSION_SECONDS + 1.0;
     srv.state.login.set_clock(Arc::new(move || future));
     assert_eq!(
@@ -519,4 +519,191 @@ async fn login_setup_live_activation_and_fail_closed() {
     for (u, p) in [("", PASSWORD), (" owner ", PASSWORD), ("owner", "short")] {
         assert!(check_login.set_credentials(u, p).is_err());
     }
+}
+
+#[tokio::test]
+async fn login_db_errors_and_public_origin_fail_closed() {
+    // 1. Healthy ownerless loopback mode continues to work.
+    let open_srv = TestServer::start().await;
+    assert_eq!(200, open_srv.get("/api/session").await.status().as_u16());
+    assert_eq!(200, open_srv.get("/studio/").await.status().as_u16());
+
+    // 2. Corrupting login.sqlite3 after startup rejects all protected routes (no private handler runs).
+    let srv = setup_login_server().await;
+    let (_, valid_token) = sign_in(&srv).await;
+    let client = bare_client();
+    assert_eq!(
+        200,
+        client
+            .get(srv.url("/api/projects"))
+            .header("host", "studio.comicsol.com")
+            .header("cookie", format!("{AUTH_COOKIE}={valid_token}"))
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .as_u16()
+    );
+
+    fs::write(srv.state.login.path(), b"not a valid sqlite database").unwrap();
+    assert!(srv.state.login.enabled().is_err());
+    assert!(srv.state.login.valid(&valid_token).is_err());
+
+    let api_resp = client
+        .get(srv.url("/api/projects"))
+        .header("host", "studio.comicsol.com")
+        .header("cookie", format!("{AUTH_COOKIE}={valid_token}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(503, api_resp.status().as_u16());
+    let api_body: Value = api_resp.json().await.unwrap();
+    assert_eq!("auth_unavailable", api_body["error"]["code"]);
+
+    let page_resp = client
+        .get(srv.url("/studio/"))
+        .header("host", "studio.comicsol.com")
+        .header("cookie", format!("{AUTH_COOKIE}={valid_token}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(503, page_resp.status().as_u16());
+    let page_text = page_resp.text().await.unwrap();
+    assert!(!page_text.contains("<!doctype html>"));
+
+    // 3. Public origin STILL requires a verified session even if the owner row is removed after startup.
+    let srv2 = setup_login_server().await;
+    {
+        let conn = rusqlite::Connection::open(srv2.state.login.path()).unwrap();
+        conn.execute("DELETE FROM owner", []).unwrap();
+    }
+    assert_eq!(Ok(false), srv2.state.login.enabled().map_err(|_| ()));
+    let unauth_api = client
+        .get(srv2.url("/api/projects"))
+        .header("host", "studio.comicsol.com")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(401, unauth_api.status().as_u16());
+    let unauth_page = client
+        .get(srv2.url("/studio/"))
+        .header("host", "studio.comicsol.com")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(303, unauth_page.status().as_u16());
+    assert_eq!("/login", unauth_page.headers().get("location").unwrap());
+}
+
+#[tokio::test]
+async fn logout_surfaces_revocation_failure_while_clearing_cookies() {
+    let srv = setup_login_server().await;
+    let client = bare_client();
+    let (_, auth_token) = sign_in(&srv).await;
+    let auth_cookie = format!("{AUTH_COOKIE}={auth_token}");
+
+    // Revoking a non-existent session token succeeds.
+    srv.state.login.revoke("nonexistent-token-value").unwrap();
+
+    // Acquire CSRF cookie + token for POST /logout.
+    let sess_resp = client
+        .get(srv.url("/api/session"))
+        .header("host", "studio.comicsol.com")
+        .header("cookie", &auth_cookie)
+        .send()
+        .await
+        .unwrap();
+    let csrf_cookie = sess_resp
+        .headers()
+        .get_all(reqwest::header::SET_COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .filter_map(|s| s.split(';').next())
+        .find(|s| s.starts_with(&format!("{CSRF_COOKIE}=")))
+        .unwrap()
+        .to_string();
+    let sess_body: Value = sess_resp.json().await.unwrap();
+    let csrf = sess_body["csrfToken"].as_str().unwrap().to_string();
+
+    // Block DELETE on sessions (simulating a read-only database that still permits SELECT).
+    {
+        let conn = rusqlite::Connection::open(srv.state.login.path()).unwrap();
+        conn.execute_batch(
+            "CREATE TRIGGER block_session_delete BEFORE DELETE ON sessions \
+             BEGIN SELECT RAISE(ABORT, 'simulated read-only database'); END;",
+        )
+        .unwrap();
+    }
+
+    let logout = client
+        .post(srv.url("/logout"))
+        .header("host", "studio.comicsol.com")
+        .header("origin", ORIGIN)
+        .header("cookie", format!("{auth_cookie}; {csrf_cookie}"))
+        .header("x-csrf-token", &csrf)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        503,
+        logout.status().as_u16(),
+        "logout must not silently redirect/succeed when server-side revocation fails"
+    );
+    let set_cookies: Vec<String> = logout
+        .headers()
+        .get_all(reqwest::header::SET_COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .map(ToString::to_string)
+        .collect();
+    assert!(
+        set_cookies
+            .iter()
+            .any(|c| c.starts_with(&format!("{AUTH_COOKIE}=;")) && c.contains("Max-Age=0")),
+        "local auth cookie must still be cleared on revocation error: {set_cookies:?}"
+    );
+    assert!(
+        set_cookies
+            .iter()
+            .any(|c| c.starts_with(&format!("{CSRF_COOKIE}=;")) && c.contains("Max-Age=0")),
+        "local csrf cookie must still be cleared on revocation error: {set_cookies:?}"
+    );
+}
+
+#[tokio::test]
+async fn login_body_limit_enforced_at_exact_boundary_and_for_streamed_bodies() {
+    let srv = setup_login_server().await;
+    let client = bare_client();
+
+    // Exact 16 KiB boundary is accepted past the size check (rejected on missing CSRF as 403, not 413).
+    let exact_body = vec![b'a'; 16 * 1024];
+    let exact_resp = client
+        .post(srv.url("/login"))
+        .header("host", "studio.comicsol.com")
+        .header("origin", ORIGIN)
+        .body(exact_body)
+        .send()
+        .await
+        .unwrap();
+    assert_ne!(413, exact_resp.status().as_u16());
+
+    // Streamed body (no Content-Length) of 16 KiB + 1 byte is rejected with 413 login HTML page.
+    let chunks: Vec<Result<bytes::Bytes, std::io::Error>> = vec![
+        Ok(bytes::Bytes::from(vec![b'a'; 8 * 1024])),
+        Ok(bytes::Bytes::from(vec![b'b'; 8 * 1024])),
+        Ok(bytes::Bytes::from(vec![b'c'; 1])),
+    ];
+    let streamed_resp = client
+        .post(srv.url("/login"))
+        .header("host", "studio.comicsol.com")
+        .header("origin", ORIGIN)
+        .body(reqwest::Body::wrap_stream(futures_util::stream::iter(
+            chunks,
+        )))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(413, streamed_resp.status().as_u16());
+    let html = streamed_resp.text().await.unwrap();
+    assert!(html.contains("too large"));
 }

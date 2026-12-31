@@ -16,11 +16,14 @@ services:
       COMICSOL_STUDIO_ALLOW_BRIDGE_BIND: "1"
       COMICSOL_STUDIO_PORT: "${COMICSOL_STUDIO_PORT:-8766}"
       RUST_LOG: "${RUST_LOG:-info}"
-      # Optional: set COMICSOL_STUDIO_PUBLIC_ORIGIN (requires --set-login first)
-      # COMICSOL_STUDIO_PUBLIC_ORIGIN: https://studio.comicsol.com
-      # Optional provider keys (set in .env, never commit secrets):
-      # OPENAI_API_KEY: "${OPENAI_API_KEY:-}"
-      # ANTHROPIC_API_KEY: "${ANTHROPIC_API_KEY:-}"
+      # Optional public origin (set in .env; requires --set-login before enabling):
+      COMICSOL_STUDIO_PUBLIC_ORIGIN: "${COMICSOL_STUDIO_PUBLIC_ORIGIN:-}"
+      # Optional provider keys and model overrides (set in .env, never commit secrets):
+      OPENAI_API_KEY: "${OPENAI_API_KEY:-}"
+      ANTHROPIC_API_KEY: "${ANTHROPIC_API_KEY:-}"
+      COMICSOL_STUDIO_OPENAI_IMAGE_MODEL: "${COMICSOL_STUDIO_OPENAI_IMAGE_MODEL:-}"
+      COMICSOL_STUDIO_OPENAI_TEXT_MODEL: "${COMICSOL_STUDIO_OPENAI_TEXT_MODEL:-}"
+      COMICSOL_STUDIO_ANTHROPIC_TEXT_MODEL: "${COMICSOL_STUDIO_ANTHROPIC_TEXT_MODEL:-}"
     volumes:
       - comicsol_studio_data:/var/lib/comicsol-studio
     security_opt:

@@ -675,3 +675,258 @@ async fn malformed_panel_review_is_refused_not_crashed() {
         assert_eq!(422, resp.status().as_u16());
     }
 }
+
+#[tokio::test]
+async fn invalid_parameters_return_422_studio_error_envelope() {
+    let srv = TestServer::start().await;
+    let project: Value = srv
+        .post_json(
+            "/api/projects",
+            None,
+            json!({ "starter": "minimal-one-page" }),
+        )
+        .await
+        .json()
+        .await
+        .unwrap();
+    let pid = project["id"].as_str().unwrap();
+
+    // Malformed numeric path parameter (`pages/abc/review`).
+    let bad_path = srv
+        .get(&format!("/api/projects/{pid}/pages/abc/review"))
+        .await;
+    assert_eq!(422, bad_path.status().as_u16());
+    assert!(
+        bad_path
+            .headers()
+            .get("content-type")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .contains("application/json")
+    );
+    let bad_path_json: Value = bad_path.json().await.unwrap();
+    assert_eq!("invalid_request", bad_path_json["error"]["code"]);
+
+    // Malformed numeric query parameter (`?w=abc`).
+    let bad_query = srv
+        .get(&format!(
+            "/api/projects/{pid}/thumb/pages/page-001.png?w=abc"
+        ))
+        .await;
+    assert_eq!(422, bad_query.status().as_u16());
+    assert!(
+        bad_query
+            .headers()
+            .get("content-type")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .contains("application/json")
+    );
+    let bad_query_json: Value = bad_query.json().await.unwrap();
+    assert_eq!("invalid_request", bad_query_json["error"]["code"]);
+
+    // Malformed multipart upload (wrong Content-Type).
+    let bad_multi = srv
+        .post_json("/api/projects/import", None, json!({ "not": "multipart" }))
+        .await;
+    assert_eq!(422, bad_multi.status().as_u16());
+    assert!(
+        bad_multi
+            .headers()
+            .get("content-type")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .contains("application/json")
+    );
+    let bad_multi_json: Value = bad_multi.json().await.unwrap();
+    assert_eq!("invalid_request", bad_multi_json["error"]["code"]);
+}
+
+#[tokio::test]
+async fn file_delivery_supports_byte_ranges_and_unsatisfiable_416() {
+    let srv = TestServer::start().await;
+    let mut project: Value = srv
+        .post_json(
+            "/api/projects",
+            None,
+            json!({ "starter": "minimal-one-page" }),
+        )
+        .await
+        .json()
+        .await
+        .unwrap();
+    project = prepare(&srv, &project).await;
+    project = upload_ready_jobs(&srv, project).await;
+    project = prepare(&srv, &project).await;
+    project = upload_ready_jobs(&srv, project).await;
+    let pid = project["id"].as_str().unwrap().to_string();
+
+    let panels = project["panels"].as_array().unwrap().clone();
+    for panel in panels {
+        let panel_id = panel["id"].as_str().unwrap();
+        let ctx: Value = srv
+            .get(&format!("/api/projects/{pid}/panels/{panel_id}/review"))
+            .await
+            .json()
+            .await
+            .unwrap();
+        let cids: Vec<String> = ctx["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap().to_string())
+            .collect();
+        project = srv
+            .post_json(
+                &format!("/api/projects/{pid}/panels/{panel_id}/review"),
+                project["revision"].as_i64(),
+                json!({ "checks": checks_for(&cids, panel_id), "assessments": assessments_for(&ctx) }),
+            )
+            .await
+            .json()
+            .await
+            .unwrap();
+    }
+    project = srv
+        .post_empty(
+            &format!("/api/projects/{pid}/pages/compose"),
+            project["revision"].as_i64(),
+        )
+        .await
+        .json()
+        .await
+        .unwrap();
+    let pages = project["pages"].as_array().unwrap().clone();
+    for pg in pages {
+        let number = pg["number"].as_u64().unwrap();
+        let ctx: Value = srv
+            .get(&format!("/api/projects/{pid}/pages/{number}/review"))
+            .await
+            .json()
+            .await
+            .unwrap();
+        let cids: Vec<String> = ctx["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap().to_string())
+            .collect();
+        let balloons: serde_json::Map<String, Value> = ctx["balloons"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|b| {
+                (
+                    format!(
+                        "{}/{}",
+                        b["panelId"].as_str().unwrap(),
+                        b["textId"].as_str().unwrap()
+                    ),
+                    json!("pass"),
+                )
+            })
+            .collect();
+        project = srv
+            .post_json(
+                &format!("/api/projects/{pid}/pages/{number}/review"),
+                project["revision"].as_i64(),
+                json!({ "checks": checks_for(&cids, &format!("page-{number}")), "balloons": balloons }),
+            )
+            .await
+            .json()
+            .await
+            .unwrap();
+    }
+    project = srv
+        .post_empty(
+            &format!("/api/projects/{pid}/finalize"),
+            project["revision"].as_i64(),
+        )
+        .await
+        .json()
+        .await
+        .unwrap();
+
+    let pdf_url = project["exports"]["pdf"].as_str().unwrap();
+    let full_pdf = srv.get(pdf_url).await;
+    assert_eq!(200, full_pdf.status().as_u16());
+    assert_eq!("bytes", full_pdf.headers().get("accept-ranges").unwrap());
+    let full_bytes = full_pdf.bytes().await.unwrap();
+    let total = full_bytes.len();
+
+    // 206 Partial Content for `bytes=0-7`.
+    let partial = srv
+        .client
+        .get(srv.url(pdf_url))
+        .header("range", "bytes=0-7")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(206, partial.status().as_u16());
+    assert_eq!(
+        format!("bytes 0-7/{total}"),
+        partial
+            .headers()
+            .get("content-range")
+            .unwrap()
+            .to_str()
+            .unwrap()
+    );
+    let partial_bytes = partial.bytes().await.unwrap();
+    assert_eq!(8, partial_bytes.len());
+    assert_eq!(&full_bytes[..8], &partial_bytes[..]);
+    assert!(partial_bytes.starts_with(b"%PDF-"));
+
+    // 206 suffix range (`bytes=-16`).
+    let tail = srv
+        .client
+        .get(srv.url(pdf_url))
+        .header("range", "bytes=-16")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(206, tail.status().as_u16());
+    assert_eq!(&full_bytes[total - 16..], &tail.bytes().await.unwrap()[..]);
+
+    // 416 Range Not Satisfiable for out-of-bounds range.
+    let oob = srv
+        .client
+        .get(srv.url(pdf_url))
+        .header("range", format!("bytes={total}-"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(416, oob.status().as_u16());
+    assert_eq!(
+        format!("bytes */{total}"),
+        oob.headers()
+            .get("content-range")
+            .unwrap()
+            .to_str()
+            .unwrap()
+    );
+
+    // Archive export streams cleanly and honors range requests + attachment header.
+    let archive_partial = srv
+        .client
+        .post(srv.url(&format!("/api/projects/{pid}/exports/archive")))
+        .headers(srv.write_headers(None))
+        .header("range", "bytes=0-3")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(206, archive_partial.status().as_u16());
+    assert!(
+        archive_partial
+            .headers()
+            .get("content-disposition")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .starts_with("attachment; filename=")
+    );
+    assert_eq!(4, archive_partial.bytes().await.unwrap().len());
+}

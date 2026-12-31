@@ -453,3 +453,90 @@ async fn rooftop_stories_pages_record_and_build_end_to_end() {
     .unwrap();
     assert!(site_dir.join("demo/recording.json").is_file());
 }
+
+#[test]
+fn pages_recorder_caches_encoded_assets_by_input_digest() {
+    let temp = TempDir::new().unwrap();
+    let files_dir = temp.path().join("files");
+    fs::create_dir_all(&files_dir).unwrap();
+    let mut cache = pages_record::RecordedFileCache::new(files_dir.clone());
+
+    let mut encodes = 0usize;
+    let img_a = b"png-bytes-version-1";
+    let img_b = b"png-bytes-version-2";
+
+    let first = cache
+        .store_with_encoder("image/png", img_a, |raw| {
+            encodes += 1;
+            Ok(format!("webp:{:?}", raw).into_bytes())
+        })
+        .unwrap();
+    // Second revision with identical PNG bytes must reuse the cached WebP without re-encoding.
+    let second = cache
+        .store_with_encoder("image/png", img_a, |raw| {
+            encodes += 1;
+            Ok(format!("webp:{:?}", raw).into_bytes())
+        })
+        .unwrap();
+    assert_eq!(first, second);
+    assert_eq!(1, encodes, "identical input PNG must encode only once");
+
+    // Different PNG bytes at the same logical path must encode and write a new file.
+    let updated = cache
+        .store_with_encoder("image/png", img_b, |raw| {
+            encodes += 1;
+            Ok(format!("webp:{:?}", raw).into_bytes())
+        })
+        .unwrap();
+    assert_ne!(first, updated);
+    assert_eq!(2, encodes);
+    assert!(temp.path().join(&first).is_file());
+    assert!(temp.path().join(&updated).is_file());
+}
+
+#[test]
+fn playwright_runner_resolves_paths_with_spaces_and_platform_suffix() {
+    let node = matches!(
+        Command::new("node").arg("--version").output(),
+        Ok(o) if o.status.success()
+    );
+    if !node {
+        return;
+    }
+
+    let temp = TempDir::new().unwrap();
+    let spaced_repo = temp.path().join("checkout with spaces");
+    let script_dst = spaced_repo.join("tests/e2e/browser_e2e.mjs");
+    fs::create_dir_all(script_dst.parent().unwrap()).unwrap();
+    fs::copy(repo_root().join("tests/e2e/browser_e2e.mjs"), &script_dst).unwrap();
+
+    let out = Command::new("node")
+        .arg(&script_dst)
+        .arg("--check-paths")
+        .env_remove("STUDIO_BIN")
+        .env_remove("COMIC_SOL_BIN")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "browser_e2e --check-paths failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let parsed: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let resolved_repo = PathBuf::from(parsed["repo"].as_str().unwrap());
+    assert_eq!(
+        spaced_repo.canonicalize().unwrap(),
+        resolved_repo.canonicalize().unwrap()
+    );
+    let studio_bin = parsed["studioBin"].as_str().unwrap();
+    if cfg!(windows) {
+        assert!(studio_bin.ends_with("comicsol-studio.exe"));
+    } else {
+        assert!(studio_bin.ends_with("comicsol-studio"));
+    }
+    let engine_bin = parsed["comicSolBin"].as_str().unwrap();
+    assert!(
+        !engine_bin.contains("/home/ubuntu/comicsol-native"),
+        "engine fallback must not hardcode a developer home path: {engine_bin}"
+    );
+}

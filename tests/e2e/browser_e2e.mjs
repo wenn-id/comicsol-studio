@@ -10,16 +10,31 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { createRequire } from 'node:module';
+import { fileURLToPath } from 'node:url';
 
 const require = createRequire(import.meta.url);
+const IS_WIN = process.platform === 'win32';
+const EXE_SUFFIX = IS_WIN ? '.exe' : '';
+
+function resolveOnPath(binaryNames) {
+  const pathEnv = process.env.PATH || '';
+  for (const dir of pathEnv.split(path.delimiter)) {
+    if (!dir) continue;
+    for (const name of binaryNames) {
+      const candidate = path.join(dir, name);
+      try {
+        if (fs.statSync(candidate).isFile()) return candidate;
+      } catch {}
+    }
+  }
+  return '';
+}
 
 function loadPlaywright() {
   const candidates = [
     process.env.PLAYWRIGHT_PATH,
     'playwright',
     'playwright-core',
-    '/home/ubuntu/lk21-mirror/node_modules/playwright',
-    '/home/ubuntu/Muse-Chat-MCP/node_modules/playwright-core',
   ].filter(Boolean);
   for (const mod of candidates) {
     try {
@@ -29,19 +44,27 @@ function loadPlaywright() {
   throw new Error('Playwright not found. Set PLAYWRIGHT_PATH or install playwright.');
 }
 
-const { chromium } = loadPlaywright();
-
-const REPO = path.resolve(path.dirname(new URL(import.meta.url).pathname), '../..');
+const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
+const REPO = path.resolve(SCRIPT_DIR, '..', '..');
 const STUDIO_BIN =
-  process.env.STUDIO_BIN || path.join(REPO, 'target/release/comicsol-studio');
+  process.env.STUDIO_BIN || path.join(REPO, 'target', 'release', `comicsol-studio${EXE_SUFFIX}`);
 const COMIC_SOL_BIN =
   process.env.COMIC_SOL_BIN ||
-  '/home/ubuntu/comicsol-native/rust/status/target/release/comic-sol';
+  resolveOnPath(IS_WIN ? ['comic-sol.exe', 'comic-sol'] : ['comic-sol']);
 const CHROME_PATH =
   process.env.CHROME_PATH ||
-  (fs.existsSync('/usr/bin/google-chrome') ? '/usr/bin/google-chrome' : undefined);
+  (!IS_WIN && fs.existsSync('/usr/bin/google-chrome') ? '/usr/bin/google-chrome' : undefined);
 const BASELINE_SHOTS_DIR = process.env.BASELINE_SHOTS_DIR || '';
 const OUT_SHOTS_DIR = process.env.OUT_SHOTS_DIR || '';
+
+// Support `--check-paths` smoke mode for cross-platform path resolution verification
+// without launching a browser.
+if (process.argv.includes('--check-paths')) {
+  console.log(JSON.stringify({ repo: REPO, studioBin: STUDIO_BIN, comicSolBin: COMIC_SOL_BIN }));
+  process.exit(0);
+}
+
+const { chromium } = loadPlaywright();
 
 function startServer(dataRoot, port, extraEnv = {}) {
   const child = spawn(STUDIO_BIN, ['--data-root', dataRoot, '--port', String(port)], {
@@ -88,7 +111,10 @@ async function stopServer(child) {
 
 async function run() {
   assert.ok(fs.existsSync(STUDIO_BIN), `Missing Studio binary: ${STUDIO_BIN}`);
-  assert.ok(fs.existsSync(COMIC_SOL_BIN), `Missing native engine binary: ${COMIC_SOL_BIN}`);
+  assert.ok(
+    COMIC_SOL_BIN && fs.existsSync(COMIC_SOL_BIN),
+    `Missing native engine binary: set COMIC_SOL_BIN or install comic-sol on PATH`,
+  );
 
   const dataRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'comicsol-e2e-'));
   const port = 18779;

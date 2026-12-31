@@ -717,6 +717,9 @@ impl Studio {
             .and_then(|s| s.get("pages"))
             .and_then(Value::as_array)
         {
+            // Fetch stale panel IDs at most once per snapshot (only if any raw panel has a QA record)
+            // and propagate validation errors instead of displaying unverified panels as accepted.
+            let mut cached_stale: Option<std::collections::HashSet<String>> = None;
             for page in pages_arr {
                 if let Some(panel_arr) = page.get("panels").and_then(Value::as_array) {
                     for panel in panel_arr {
@@ -726,6 +729,22 @@ impl Studio {
                         let raw = format!("panels/raw/{pid}.png");
                         let lettered = format!("panels/{pid}/lettered.png");
                         let has_raw = engine::exists(root, &raw);
+                        let decision =
+                            if has_raw && engine::exists(root, &format!("qa/panels/{pid}.json")) {
+                                let stale = match cached_stale.as_ref() {
+                                    Some(set) => set,
+                                    None => {
+                                        let fetched = engine::stale_panel_ids(root)
+                                            .map_err(map_engine_error)?;
+                                        cached_stale.insert(fetched)
+                                    }
+                                };
+                                engine::panel_decision_with_stale(root, pid, stale)
+                                    .map(Value::String)
+                                    .unwrap_or(Value::Null)
+                            } else {
+                                Value::Null
+                            };
                         panels.push(json!({
                             "id": pid,
                             "page": page.get("number").cloned().unwrap_or(Value::Null),
@@ -733,11 +752,7 @@ impl Studio {
                             "rect": panel.get("rect").cloned().unwrap_or(Value::Null),
                             "image": if has_raw { Value::String(Self::file_url(project_id, revision, &raw)) } else { Value::Null },
                             "lettered": if engine::exists(root, &lettered) { Value::String(Self::file_url(project_id, revision, &lettered)) } else { Value::Null },
-                            "decision": if has_raw {
-                                engine::panel_decision(root, pid).map(Value::String).unwrap_or(Value::Null)
-                            } else {
-                                Value::Null
-                            },
+                            "decision": decision,
                         }));
                     }
                 }

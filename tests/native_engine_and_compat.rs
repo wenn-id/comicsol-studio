@@ -7,6 +7,8 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::Arc;
+use std::time::Duration;
 
 use regex::Regex;
 use reqwest::multipart::{Form, Part};
@@ -346,12 +348,33 @@ async fn python_created_sqlite_databases_and_projects_are_fully_compatible() {
     let root = temp.path().canonicalize().unwrap();
     copy_dir_recursive(&fixture_src, &root).unwrap();
 
-    // 1. Existing Python login.sqlite3: PBKDF2 password + active session token work in Rust.
+    // 1. Existing Python login.sqlite3: refresh the committed session's expiry relative to now
+    // (preserving its Python-issued token_hash verbatim so CI never rots after 2027-01-06),
+    // and separately verify expired sessions are rejected.
     let login = Login::open(&root).unwrap();
-    assert!(login.enabled());
+    assert!(login.enabled().unwrap());
     let existing_token = meta["session_token"].as_str().unwrap();
+    {
+        let conn = rusqlite::Connection::open(login.path()).unwrap();
+        // Force the session into the past first to confirm expired sessions are rejected.
+        conn.execute(
+            "UPDATE sessions SET expires = ?1",
+            rusqlite::params![login.now() - 60.0],
+        )
+        .unwrap();
+        assert!(
+            !login.valid(existing_token).unwrap(),
+            "expired Python session must be rejected"
+        );
+        // Now refresh expiry relative to test startup while preserving the Python token hash.
+        conn.execute(
+            "UPDATE sessions SET expires = ?1",
+            rusqlite::params![login.now() + 3600.0],
+        )
+        .unwrap();
+    }
     assert!(
-        login.valid(existing_token),
+        login.valid(existing_token).unwrap(),
         "Rust must accept Python-issued session cookie"
     );
     let fresh_token = login
@@ -365,10 +388,21 @@ async fn python_created_sqlite_databases_and_projects_are_fully_compatible() {
         "Rust must verify Python PBKDF2-HMAC-SHA256 password hash"
     );
 
-    // 2. Existing Python studio.sqlite3: schema version 1, CSRF token survival, stale run recovery.
-    {
+    // 2. Existing Python studio.sqlite3: schema version 1, CSRF token survival, stale run recovery,
+    // and exact fingerprint parity with Python's os.walk traversal.
+    let pid = meta["project_id"].as_str().unwrap();
+    let (stored_fp, stored_rev, stored_updated_at) = {
         let store = Store::open(root.join("studio.sqlite3")).unwrap();
         assert_eq!(Some("1".to_string()), store.meta("schema").unwrap());
+        let row = store.get_project(pid).unwrap().unwrap();
+        let computed_fp =
+            engine::fingerprint(&root.join("projects").join(&row.storage_name)).unwrap();
+        assert_eq!(
+            row.fingerprint, computed_fp,
+            "Rust project fingerprint must match Python's os.walk digest verbatim"
+        );
+        assert_eq!(1, row.revision);
+
         let csrf = CsrfTokens::from_store(&store).unwrap();
         assert!(
             csrf.valid(meta["csrf_token"].as_str().unwrap()),
@@ -376,13 +410,7 @@ async fn python_created_sqlite_databases_and_projects_are_fully_compatible() {
         );
         // Inject a stale 'running' run and reopen Store to verify startup recovery.
         store
-            .create_run(
-                "deadbeef0011223344556677",
-                meta["project_id"].as_str().unwrap(),
-                "render",
-                "p01-01",
-                "fake",
-            )
+            .create_run("deadbeef0011223344556677", pid, "render", "p01-01", "fake")
             .unwrap();
         let reopened = Store::open(root.join("studio.sqlite3")).unwrap();
         let recovered = reopened.run("deadbeef0011223344556677").unwrap().unwrap();
@@ -391,7 +419,8 @@ async fn python_created_sqlite_databases_and_projects_are_fully_compatible() {
             Some("Studio stopped before this finished.".to_string()),
             recovered.message
         );
-    }
+        (row.fingerprint, row.revision, row.updated_at)
+    };
 
     // 3. Boot full Rust HTTP server directly on the Python-created data root.
     let srv = TestServer::start_at_root(
@@ -409,7 +438,18 @@ async fn python_created_sqlite_databases_and_projects_are_fully_compatible() {
         .unwrap();
     let cookie = format!("{AUTH_COOKIE}={existing_token}");
 
-    let pid = meta["project_id"].as_str().unwrap();
+    // Library listing and detail read must NOT bump revision or timestamp on untouched files.
+    let list_resp = bare
+        .get(srv.url("/api/projects"))
+        .header("cookie", &cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(200, list_resp.status().as_u16());
+    let listed: Value = list_resp.json().await.unwrap();
+    assert_eq!(stored_rev, listed[0]["revision"].as_i64().unwrap());
+    assert_eq!(stored_updated_at, listed[0]["updatedAt"].as_f64().unwrap());
+
     let proj_resp = bare
         .get(srv.url(&format!("/api/projects/{pid}")))
         .header("cookie", &cookie)
@@ -420,6 +460,20 @@ async fn python_created_sqlite_databases_and_projects_are_fully_compatible() {
     let proj: Value = proj_resp.json().await.unwrap();
     assert_eq!(meta["project_title"], proj["title"]);
     assert_eq!("STORYBOARDED", proj["status"]);
+    assert_eq!(
+        stored_rev,
+        proj["revision"].as_i64().unwrap(),
+        "reading a migrated Python project must preserve revision 1"
+    );
+    assert_eq!(
+        stored_updated_at,
+        proj["updatedAt"].as_f64().unwrap(),
+        "reading a migrated Python project must preserve updatedAt"
+    );
+    let after_read_row = srv.state.studio.store.get_project(pid).unwrap().unwrap();
+    assert_eq!(stored_fp, after_read_row.fingerprint);
+    assert_eq!(stored_rev, after_read_row.revision);
+    assert_eq!(stored_updated_at, after_read_row.updated_at);
 
     // Existing Python run record is readable through API.
     let rid = meta["run_id"].as_str().unwrap();
@@ -696,6 +750,211 @@ async fn concurrent_reads_and_writes_and_post_commit_sqlite_recovery() {
     assert_eq!(409, retry2.status().as_u16());
     let after2 = srv.state.studio.store.get_project(&pid).unwrap().unwrap();
     assert_eq!(initial_rev + 1, after2.revision);
+}
+
+#[test]
+fn engine_startup_handshake_rejects_missing_or_incompatible_binary() {
+    let temp = TempDir::new().unwrap();
+    let data_root = temp.path().join("data");
+    fs::create_dir_all(&data_root).unwrap();
+    let studio_bin = env!("CARGO_BIN_EXE_comicsol-studio");
+
+    // 1. Absent executable fails server startup cleanly before serving traffic.
+    let missing_bin = temp.path().join("does-not-exist-comic-sol");
+    let out = Command::new(studio_bin)
+        .args(["--data-root"])
+        .arg(&data_root)
+        .env("COMIC_SOL_BIN", &missing_bin)
+        .output()
+        .unwrap();
+    assert!(
+        !out.status.success(),
+        "server startup must fail when COMIC_SOL_BIN is missing"
+    );
+
+    // 2. Executable that prints `comic-sol 2.0.0rc6` on --version but lacks `studio` gateway fails.
+    #[cfg(unix)]
+    let fake_bin = {
+        use std::os::unix::fs::PermissionsExt;
+        let p = temp.path().join("fake-comic-sol");
+        fs::write(
+            &p,
+            "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'comic-sol 2.0.0rc6'; exit 0; fi\necho 'unrecognized subcommand studio' >&2\nexit 2\n",
+        )
+        .unwrap();
+        let mut perms = fs::metadata(&p).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&p, perms).unwrap();
+        p
+    };
+    #[cfg(windows)]
+    let fake_bin = {
+        let p = temp.path().join("fake-comic-sol.cmd");
+        fs::write(
+            &p,
+            "@echo off\r\nif \"%1\"==\"--version\" (echo comic-sol 2.0.0rc6 & exit /b 0)\r\necho unrecognized subcommand studio 1>&2\r\nexit /b 2\r\n",
+        )
+        .unwrap();
+        p
+    };
+
+    let handshake_err =
+        engine::verify_engine_binary(&fake_bin, Duration::from_secs(5)).unwrap_err();
+    assert!(
+        handshake_err.to_string().contains("handshake")
+            || handshake_err.to_string().contains("unavailable"),
+        "expected gateway handshake failure, got: {handshake_err}"
+    );
+
+    let startup_out = Command::new(studio_bin)
+        .args(["--data-root"])
+        .arg(&data_root)
+        .env("COMIC_SOL_BIN", &fake_bin)
+        .output()
+        .unwrap();
+    assert!(
+        !startup_out.status.success(),
+        "server startup must fail when engine lacks the studio gateway"
+    );
+
+    // 3. Static-site build-landing command stays independent of engine presence.
+    let landing_out = temp.path().join("landing_site");
+    let build_out = Command::new(studio_bin)
+        .args(["build-landing", "--out"])
+        .arg(&landing_out)
+        .env("COMIC_SOL_BIN", &missing_bin)
+        .output()
+        .unwrap();
+    assert!(
+        build_out.status.success(),
+        "build-landing must not require comic-sol: {}",
+        String::from_utf8_lossy(&build_out.stderr)
+    );
+    assert!(landing_out.join("index.html").is_file());
+}
+
+#[test]
+fn native_client_times_out_on_stalled_read_and_stalled_write_and_recovers() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let temp = TempDir::new().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let spawns = Arc::new(AtomicUsize::new(0));
+    let spawns_clone = Arc::clone(&spawns);
+
+    // Spawn 1: hangs forever without reading stdin (tests bounded write deadline on large frame).
+    // Spawn 2: hangs forever without answering stdout (tests bounded read deadline).
+    // Spawn 3: real native `comic-sol studio --root` (tests recovery on next safe request).
+    let real_bin = engine::resolve_binary().unwrap();
+    let client =
+        NativeClient::with_custom_spawner(real_bin.clone(), root, move |bin, data_root| {
+            let idx = spawns_clone.fetch_add(1, Ordering::SeqCst);
+            if idx < 2 {
+                #[cfg(unix)]
+                {
+                    Command::new("sh")
+                        .args(["-c", "exec sleep 30"])
+                        .stdin(Stdio::piped())
+                        .stdout(Stdio::piped())
+                        .stderr(Stdio::piped())
+                        .spawn()
+                }
+                #[cfg(windows)]
+                {
+                    Command::new("powershell")
+                        .args(["-NoProfile", "-Command", "Start-Sleep -Seconds 30"])
+                        .stdin(Stdio::piped())
+                        .stdout(Stdio::piped())
+                        .stderr(Stdio::piped())
+                        .spawn()
+                }
+            } else {
+                Command::new(bin)
+                    .args(["studio", "--root"])
+                    .arg(data_root)
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped())
+                    .spawn()
+            }
+        });
+
+    // 1. Large payload (>512 KiB, exceeding OS pipe buffer) against a child that never reads stdin.
+    let big_blob = "x".repeat(512 * 1024);
+    let t0 = std::time::Instant::now();
+    let err1 = client
+        .call_with_timeout(
+            "studio.meta",
+            json!({ "pad": big_blob }),
+            Duration::from_millis(400),
+            false,
+        )
+        .unwrap_err();
+    assert_eq!("timeout", err1.category);
+    assert!(
+        t0.elapsed() < Duration::from_secs(5),
+        "stalled write must time out promptly, took {:?}",
+        t0.elapsed()
+    );
+    assert!(!client.has_live_process());
+
+    // 2. Small payload against a child that never responds on stdout.
+    let t1 = std::time::Instant::now();
+    let err2 = client
+        .call_with_timeout("studio.meta", json!({}), Duration::from_millis(400), false)
+        .unwrap_err();
+    assert_eq!("timeout", err2.category);
+    assert!(
+        t1.elapsed() < Duration::from_secs(5),
+        "stalled read must time out promptly, took {:?}",
+        t1.elapsed()
+    );
+    assert!(!client.has_live_process());
+
+    // 3. Next safe request spawns a fresh healthy native child and succeeds.
+    let meta = client
+        .call_with_timeout("studio.meta", json!({}), Duration::from_secs(10), true)
+        .unwrap();
+    assert!(meta.get("engine_version").and_then(Value::as_str).is_some());
+    client.close();
+}
+
+#[test]
+fn panel_decision_propagates_qa_validation_error_instead_of_claiming_accepted() {
+    let temp = TempDir::new().unwrap();
+    // Studio gateway path (`<data_root>/projects/<pid>/<slug>`): when native `project.run_qa`
+    // fails (e.g. corrupted project.json or engine error), `panel_decision` must propagate the
+    // error instead of swallowing it and returning `Some("accept")`.
+    let studio_root = temp.path().join("studio-data");
+    let proj_root = studio_root.join("projects/0123456789abcdef01234567/broken");
+    fs::create_dir_all(proj_root.join("qa/panels")).unwrap();
+    fs::write(
+        proj_root.join("qa/panels/p01-01.json"),
+        serde_json::to_vec(&json!({ "decision": "accept" })).unwrap(),
+    )
+    .unwrap();
+    fs::write(proj_root.join("project.json"), b"{broken json").unwrap();
+
+    let gw_res = engine::panel_decision(&proj_root, "p01-01");
+    engine::close_data_root(&studio_root);
+    assert!(
+        gw_res.is_err(),
+        "studio gateway panel_decision must propagate QA failure instead of returning accept: {gw_res:?}"
+    );
+
+    // Also verify `panel_decision_with_stale` marks stale panels as "stale" while keeping
+    // current accepted panels as "accept".
+    let mut stale = std::collections::HashSet::new();
+    stale.insert("p01-01".to_string());
+    assert_eq!(
+        Some("stale".to_string()),
+        engine::panel_decision_with_stale(&proj_root, "p01-01", &stale)
+    );
+    stale.clear();
+    assert_eq!(
+        Some("accept".to_string()),
+        engine::panel_decision_with_stale(&proj_root, "p01-01", &stale)
+    );
 }
 
 #[test]

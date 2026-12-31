@@ -130,17 +130,15 @@ impl Login {
         Ok(conn)
     }
 
-    pub fn enabled(&self) -> bool {
-        let Ok(conn) = self.connect() else {
-            return false;
-        };
-        conn.query_row("SELECT 1 FROM owner WHERE id = 1", [], |row| {
-            row.get::<_, i64>(0)
-        })
-        .optional()
-        .ok()
-        .flatten()
-        .is_some()
+    pub fn enabled(&self) -> Result<bool, LoginError> {
+        let conn = self.connect()?;
+        let row = conn
+            .query_row("SELECT 1 FROM owner WHERE id = 1", [], |row| {
+                row.get::<_, i64>(0)
+            })
+            .optional()
+            .map_err(|e| LoginError::Database(e.to_string()))?;
+        Ok(row.is_some())
     }
 
     pub fn set_credentials(&self, username: &str, password: &str) -> Result<(), LoginError> {
@@ -289,13 +287,11 @@ impl Login {
         }
     }
 
-    pub fn valid(&self, token: &str) -> bool {
+    pub fn valid(&self, token: &str) -> Result<bool, LoginError> {
         if token.is_empty() || token.len() > 128 {
-            return false;
+            return Ok(false);
         }
-        let Ok(conn) = self.connect() else {
-            return false;
-        };
+        let conn = self.connect()?;
         let digest = hash_token(token);
         let expires: Option<f64> = conn
             .query_row(
@@ -304,20 +300,20 @@ impl Login {
                 |row| row.get(0),
             )
             .optional()
-            .ok()
-            .flatten();
-        matches!(expires, Some(exp) if exp > self.now())
+            .map_err(|e| LoginError::Database(e.to_string()))?;
+        Ok(matches!(expires, Some(exp) if exp > self.now()))
     }
 
-    pub fn revoke(&self, token: &str) {
+    pub fn revoke(&self, token: &str) -> Result<(), LoginError> {
         if token.is_empty() {
-            return;
+            return Ok(());
         }
-        if let Ok(conn) = self.connect() {
-            let _ = conn.execute(
-                "DELETE FROM sessions WHERE token_hash = ?1",
-                params![hash_token(token)],
-            );
-        }
+        let conn = self.connect()?;
+        conn.execute(
+            "DELETE FROM sessions WHERE token_hash = ?1",
+            params![hash_token(token)],
+        )
+        .map_err(|e| LoginError::Database(e.to_string()))?;
+        Ok(())
     }
 }

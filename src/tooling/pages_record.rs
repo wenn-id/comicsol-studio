@@ -110,6 +110,55 @@ pub async fn record_pages_session(sample: &Path, out: &Path) -> Result<(usize, u
     res
 }
 
+/// Deduplicate recorded file conversion by `(content_type, input_sha256)` within a recording
+/// so revision-bumped URLs pointing to unchanged PNGs do not re-encode WebP repeatedly.
+pub struct RecordedFileCache {
+    files_dir: PathBuf,
+    by_input: HashMap<(String, String), String>,
+}
+
+impl RecordedFileCache {
+    pub fn new(files_dir: PathBuf) -> Self {
+        Self {
+            files_dir,
+            by_input: HashMap::new(),
+        }
+    }
+
+    pub fn store_with_encoder<F>(
+        &mut self,
+        content_type: &str,
+        raw_bytes: &[u8],
+        mut encode_png_to_webp: F,
+    ) -> Result<String, String>
+    where
+        F: FnMut(&[u8]) -> Result<Vec<u8>, String>,
+    {
+        let input_digest = hex::encode(Sha256::digest(raw_bytes));
+        let cache_key = (content_type.to_string(), input_digest);
+        if let Some(existing) = self.by_input.get(&cache_key) {
+            return Ok(existing.clone());
+        }
+
+        let (kind, out_bytes) = if content_type == "image/png" {
+            ("image/webp", encode_png_to_webp(raw_bytes)?)
+        } else {
+            (content_type, raw_bytes.to_vec())
+        };
+        let ext = extension_for_content_type(kind);
+        let out_hash = hex::encode(Sha256::digest(&out_bytes));
+        let name = format!("{}{ext}", &out_hash[..16]);
+        let target = self.files_dir.join(&name);
+        if !target.exists() {
+            fs::write(&target, &out_bytes)
+                .map_err(|e| format!("failed writing {}: {e}", target.display()))?;
+        }
+        let rel = format!("files/{name}");
+        self.by_input.insert(cache_key, rel.clone());
+        Ok(rel)
+    }
+}
+
 struct Recorder {
     sample: PathBuf,
     out: PathBuf,
@@ -122,6 +171,7 @@ struct Recorder {
     panel_qa: HashMap<String, Value>,
     responses: BTreeMap<String, Value>,
     files: BTreeMap<String, String>,
+    file_cache: RecordedFileCache,
     steps: Vec<Value>,
     project: Option<Value>,
     file_url_re: Regex,
@@ -210,6 +260,7 @@ impl Recorder {
             panel_qa,
             responses: BTreeMap::new(),
             files: BTreeMap::new(),
+            file_cache: RecordedFileCache::new(out.join("files")),
             steps: Vec::new(),
             project: None,
             file_url_re: Regex::new(r#"/api/projects/[a-f0-9]{24}/(?:files|thumb)/[^"\s]+"#)
@@ -274,7 +325,7 @@ impl Recorder {
         if !resp.status().is_success() {
             return Err(format!("GET {url} returned {}", resp.status()));
         }
-        let mut kind = resp
+        let kind = resp
             .headers()
             .get(reqwest::header::CONTENT_TYPE)
             .and_then(|v| v.to_str().ok())
@@ -283,25 +334,14 @@ impl Recorder {
             .next()
             .unwrap_or("application/octet-stream")
             .to_string();
-        let mut content = resp
+        let content = resp
             .bytes()
             .await
-            .map_err(|e| format!("failed reading {url}: {e}"))?
-            .to_vec();
-        if kind == "image/png" {
-            content = rasters::png_to_webp(&content)
-                .map_err(|e| format!("failed converting {url} to webp: {e}"))?;
-            kind = "image/webp".to_string();
-        }
-        let ext = extension_for_content_type(&kind);
-        let hash = hex::encode(Sha256::digest(&content));
-        let name = format!("{}{ext}", &hash[..16]);
-        let target = self.out.join("files").join(&name);
-        if !target.exists() {
-            fs::write(&target, &content)
-                .map_err(|e| format!("failed writing {}: {e}", target.display()))?;
-        }
-        self.files.insert(url.to_string(), format!("files/{name}"));
+            .map_err(|e| format!("failed reading {url}: {e}"))?;
+        let rel = self.file_cache.store_with_encoder(&kind, &content, |raw| {
+            rasters::png_to_webp(raw).map_err(|e| format!("failed converting {url} to webp: {e}"))
+        })?;
+        self.files.insert(url.to_string(), rel);
         Ok(())
     }
 

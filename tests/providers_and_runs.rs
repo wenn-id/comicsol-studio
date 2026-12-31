@@ -493,6 +493,84 @@ async fn anthropic_client_sse_streaming_and_errors_over_mock_server() {
     assert!(err.to_string().contains("rate limit"));
 }
 
+#[tokio::test]
+async fn anthropic_sse_preserves_multibyte_utf8_across_every_split_and_rejects_invalid_utf8() {
+    let payload_json = json!({
+        "cafe": "Café",
+        "japanese": "日本語テスト",
+        "emoji": "🎨✨",
+    });
+    let escaped_json = serde_json::to_string(&payload_json).unwrap();
+    let sse = format!(
+        "event: content_block_delta\n\
+         data: {{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{{\"type\":\"text_delta\",\"text\":{}}}}}\n\n\
+         event: message_delta\n\
+         data: {{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"end_turn\"}}}}\n\n",
+        serde_json::to_string(&escaped_json).unwrap()
+    );
+    let sse_bytes = sse.into_bytes();
+
+    #[derive(Clone)]
+    struct SplitState {
+        chunks: Arc<Mutex<Vec<Vec<u8>>>>,
+    }
+    let st = SplitState {
+        chunks: Arc::new(Mutex::new(Vec::new())),
+    };
+
+    let app = Router::new()
+        .route(
+            "/v1/messages",
+            post(|State(s): State<SplitState>| async move {
+                let parts: Vec<Result<bytes::Bytes, std::io::Error>> = s
+                    .chunks
+                    .lock()
+                    .unwrap()
+                    .clone()
+                    .into_iter()
+                    .map(|v| Ok(bytes::Bytes::from(v)))
+                    .collect();
+                Response::builder()
+                    .status(200)
+                    .header("content-type", "text/event-stream")
+                    .body(axum::body::Body::from_stream(futures_util::stream::iter(
+                        parts,
+                    )))
+                    .unwrap()
+            }),
+        )
+        .with_state(st.clone());
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let model = AnthropicText::with_base_url(
+        "sk-ant-test".to_string(),
+        format!("http://127.0.0.1:{port}"),
+        "claude-opus-5-5".to_string(),
+    );
+
+    // Exercise every single byte split position across the entire SSE payload (including inside Café, 日本語, 🎨).
+    for split in 1..sse_bytes.len() {
+        *st.chunks.lock().unwrap() = vec![sse_bytes[..split].to_vec(), sse_bytes[split..].to_vec()];
+        let out = model
+            .complete_json_async("sys", "go", &json!({ "type": "object" }), None, "low")
+            .await
+            .unwrap_or_else(|e| panic!("split {split} failed: {e}"));
+        assert_eq!(payload_json, out, "UTF-8 corrupted at byte split {split}");
+    }
+
+    // Reject malformed UTF-8 sequences instead of silently inserting replacement characters.
+    *st.chunks.lock().unwrap() = vec![b"data: {\"bad\": \"\xff\xfe\"}\n\n".to_vec()];
+    let bad = model
+        .complete_json_async("sys", "go", &json!({ "type": "object" }), None, "low")
+        .await;
+    assert!(bad.is_err(), "invalid UTF-8 SSE line must be rejected");
+}
+
 async fn wait_run(srv: &TestServer, project_id: &str, run_id: &str) -> Value {
     for _ in 0..600 {
         let current: Value = srv

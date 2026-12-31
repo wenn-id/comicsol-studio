@@ -99,6 +99,12 @@ async fn main() -> ExitCode {
         return run_set_login(&config);
     }
 
+    // Fail closed at startup if the pinned native comic-sol gateway is missing or incompatible.
+    if let Err(err) = engine::verify_engine_ready() {
+        eprintln!("error: {err}");
+        return ExitCode::from(2);
+    }
+
     let (router, state) = match build_app(config.clone(), None) {
         Ok(parts) => parts,
         Err(err) => {

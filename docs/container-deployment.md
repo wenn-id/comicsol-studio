@@ -39,6 +39,9 @@ curl -fsS http://127.0.0.1:8766/healthz
 - Sets `COMICSOL_STUDIO_HOST=0.0.0.0` + `COMICSOL_STUDIO_ALLOW_BRIDGE_BIND=1` inside the
   container so bridge-forwarded traffic reaches the listener while ordinary local runs stay
   loopback-only.
+- Explicitly forwards optional `.env` values (`COMICSOL_STUDIO_PUBLIC_ORIGIN`, `OPENAI_API_KEY`,
+  `ANTHROPIC_API_KEY`, `COMICSOL_STUDIO_OPENAI_IMAGE_MODEL`, `COMICSOL_STUDIO_OPENAI_TEXT_MODEL`,
+  `COMICSOL_STUDIO_ANTHROPIC_TEXT_MODEL`) with empty defaults that Studio treats as unset.
 - Enforces `no-new-privileges:true`, `cap_drop: [ALL]`, `pids_limit: 256`, `mem_limit: 2g`,
   and `cpus: 2.0`.
 - Uses the native zero-Python `HEALTHCHECK`: `/usr/local/bin/comicsol-studio healthcheck`.

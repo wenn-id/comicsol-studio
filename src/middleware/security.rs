@@ -79,9 +79,35 @@ pub async fn host_guard_middleware(
     response
 }
 
+#[derive(Clone)]
+pub struct LoginGuardState {
+    pub login: Login,
+    pub require_session: bool,
+}
+
+fn auth_unavailable_response(path: &str) -> Response {
+    if path == "/api" || path.starts_with("/api/") {
+        return error_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "auth_unavailable",
+            "Studio could not verify sign-in status right now.",
+            Some("Check the Studio data directory and try again."),
+            &[],
+        );
+    }
+    let mut resp = (
+        StatusCode::SERVICE_UNAVAILABLE,
+        "Studio could not verify sign-in status right now.",
+    )
+        .into_response();
+    resp.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    resp
+}
+
 /// Protect `/studio`, `/studio/*`, `/api`, `/api/*`, and `/logout` before body parsing.
 pub async fn login_guard_middleware(
-    State(login): State<Login>,
+    State(guard): State<LoginGuardState>,
     request: Request,
     next: Next,
 ) -> Response {
@@ -89,11 +115,33 @@ pub async fn login_guard_middleware(
     let is_studio_or_api = matches!(path.as_str(), "/studio" | "/api" | "/logout")
         || path.starts_with("/studio/")
         || path.starts_with("/api/");
-    let protected = is_studio_or_api && login.enabled();
+
+    if !is_studio_or_api {
+        return next.run(request).await;
+    }
+
+    let protected = if guard.require_session {
+        true
+    } else {
+        match guard.login.enabled() {
+            Ok(enabled) => enabled,
+            Err(err) => {
+                tracing::error!(error = %err, "login database lookup failed; rejecting protected request");
+                return auth_unavailable_response(&path);
+            }
+        }
+    };
 
     if protected {
         let token = get_cookie(request.headers(), AUTH_COOKIE).unwrap_or_default();
-        if !login.valid(&token) {
+        let valid = match guard.login.valid(&token) {
+            Ok(v) => v,
+            Err(err) => {
+                tracing::error!(error = %err, "session validation failed; rejecting protected request");
+                return auth_unavailable_response(&path);
+            }
+        };
+        if !valid {
             if path == "/api" || path.starts_with("/api/") {
                 return error_response(
                     StatusCode::UNAUTHORIZED,

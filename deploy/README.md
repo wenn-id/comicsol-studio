@@ -68,7 +68,17 @@ Point your Cloudflare Tunnel public hostname route `studio.comicsol.com` (`HTTP`
 
 ## 4. Cloudflare Pages Landing
 
-Build the public landing without `/studio/`, `/api/`, or `/demo/`:
+Build the public landing without `/studio/`, `/api/`, or `/demo/` directly from a clean
+checkout (requires only the pinned Rust toolchain in `rust-toolchain.toml`, no Python and no
+native `comic-sol` engine binary):
+
+```bash
+cargo run --release --locked --bin comicsol-studio -- build-landing \
+  --out public_site \
+  --studio-origin https://studio.comicsol.com
+```
+
+If `comicsol-studio` is already installed on the host, you can invoke the binary directly:
 
 ```bash
 /usr/local/bin/comicsol-studio build-landing \
@@ -76,7 +86,14 @@ Build the public landing without `/studio/`, `/api/`, or `/demo/`:
   --studio-origin https://studio.comicsol.com
 ```
 
-Deploy `public_site` to Cloudflare Pages (`comicsol.com`).
+In the Cloudflare Pages project settings for `comicsol.com`:
+- **Build command**: `cargo run --release --locked --bin comicsol-studio -- build-landing --out public_site --studio-origin https://studio.comicsol.com`
+- **Build output directory**: `public_site`
+
+Update this Cloudflare Pages build command from the legacy `python3 deploy/build_landing.py`
+command and verify a green preview deployment before deploying the Python removal to production.
+(The GitHub Pages workflow in `.github/workflows/pages.yml` builds a separate interactive demo
+preview.)
 
 ## 5. Upgrades, Backups & Rollback
 

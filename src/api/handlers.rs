@@ -2,18 +2,26 @@
 
 use std::collections::HashMap;
 use std::fs;
+use std::io::SeekFrom;
 use std::path::{Component, Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
 use axum::Json;
 use axum::body::Body;
-use axum::extract::{Multipart, Path as AxumPath, Query, State};
+use axum::extract::multipart::MultipartRejection;
+use axum::extract::rejection::{PathRejection, QueryRejection};
+use axum::extract::{
+    FromRequest, FromRequestParts, Multipart, Path as AxumPath, Query, Request, State,
+};
+use axum::http::request::Parts;
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::response::{Html, IntoResponse, Redirect, Response};
 use bytes::Bytes;
+use futures_util::StreamExt;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use subtle::ConstantTimeEq;
+use tokio::io::{AsyncReadExt, AsyncSeekExt};
 
 use crate::api::routes::{AppState, CONSOLE_PATH};
 use crate::auth::{AUTH_COOKIE, CSRF_COOKIE, LoginError, login::SESSION_MAX_AGE_SECS};
@@ -24,7 +32,80 @@ use crate::middleware::security::{
 use crate::services::rasters;
 
 pub const MAX_ARCHIVE_BYTES: usize = 512 * 1024 * 1024;
-const MAX_LOGIN_BODY_BYTES: usize = 16 * 1024;
+pub const MAX_LOGIN_BODY_BYTES: usize = 16 * 1024;
+
+// ---------------------------------------------------------------------------
+// Custom extractors preserving the Studio JSON 422 error envelope
+// ---------------------------------------------------------------------------
+
+pub struct StudioPath<T>(pub T);
+
+impl<S, T> FromRequestParts<S> for StudioPath<T>
+where
+    S: Send + Sync,
+    AxumPath<T>: FromRequestParts<S, Rejection = PathRejection>,
+{
+    type Rejection = StudioError;
+
+    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
+        AxumPath::<T>::from_request_parts(parts, state)
+            .await
+            .map(|AxumPath(v)| Self(v))
+            .map_err(|err| {
+                StudioError::invalid_with_details(
+                    "Studio could not read that request.",
+                    vec![format!("path: {}", err.body_text())],
+                    None::<String>,
+                )
+            })
+    }
+}
+
+pub struct StudioQuery<T>(pub T);
+
+impl<S, T> FromRequestParts<S> for StudioQuery<T>
+where
+    S: Send + Sync,
+    Query<T>: FromRequestParts<S, Rejection = QueryRejection>,
+{
+    type Rejection = StudioError;
+
+    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
+        Query::<T>::from_request_parts(parts, state)
+            .await
+            .map(|Query(v)| Self(v))
+            .map_err(|err| {
+                StudioError::invalid_with_details(
+                    "Studio could not read that request.",
+                    vec![format!("query: {}", err.body_text())],
+                    None::<String>,
+                )
+            })
+    }
+}
+
+pub struct StudioMultipart(pub Multipart);
+
+impl<S> FromRequest<S> for StudioMultipart
+where
+    S: Send + Sync,
+    Multipart: FromRequest<S, Rejection = MultipartRejection>,
+{
+    type Rejection = StudioError;
+
+    async fn from_request(req: Request, state: &S) -> Result<Self, Self::Rejection> {
+        Multipart::from_request(req, state)
+            .await
+            .map(Self)
+            .map_err(|err| {
+                StudioError::invalid_with_details(
+                    "Studio could not read that request.",
+                    vec![format!("multipart: {}", err.body_text())],
+                    None::<String>,
+                )
+            })
+    }
+}
 
 // ---------------------------------------------------------------------------
 // Response & extractor helpers
@@ -102,21 +183,107 @@ fn html_escape(input: &str, quote: bool) -> String {
     out
 }
 
-fn serve_file_response(
+enum ByteRange {
+    Satisfiable { start: u64, end: u64 },
+    Unsatisfiable,
+    Ignore,
+}
+
+fn parse_byte_range(header_val: &str, total_len: u64) -> ByteRange {
+    let trimmed = header_val.trim();
+    let Some(spec) = trimmed.strip_prefix("bytes=") else {
+        return ByteRange::Ignore;
+    };
+    let spec = spec.trim();
+    if spec.is_empty() || spec.contains(',') {
+        return ByteRange::Ignore;
+    }
+    let Some((raw_start, raw_end)) = spec.split_once('-') else {
+        return ByteRange::Ignore;
+    };
+    let raw_start = raw_start.trim();
+    let raw_end = raw_end.trim();
+    if total_len == 0 {
+        return ByteRange::Unsatisfiable;
+    }
+    if raw_start.is_empty() {
+        let Ok(suffix) = raw_end.parse::<u64>() else {
+            return ByteRange::Ignore;
+        };
+        if suffix == 0 {
+            return ByteRange::Unsatisfiable;
+        }
+        return ByteRange::Satisfiable {
+            start: total_len.saturating_sub(suffix),
+            end: total_len - 1,
+        };
+    }
+    let Ok(start) = raw_start.parse::<u64>() else {
+        return ByteRange::Ignore;
+    };
+    if start >= total_len {
+        return ByteRange::Unsatisfiable;
+    }
+    if raw_end.is_empty() {
+        return ByteRange::Satisfiable {
+            start,
+            end: total_len - 1,
+        };
+    }
+    let Ok(end_req) = raw_end.parse::<u64>() else {
+        return ByteRange::Ignore;
+    };
+    if end_req < start {
+        return ByteRange::Unsatisfiable;
+    }
+    ByteRange::Satisfiable {
+        start,
+        end: end_req.min(total_len - 1),
+    }
+}
+
+fn file_body_stream(file: tokio::fs::File, remaining: u64) -> Body {
+    const CHUNK_SIZE: usize = 64 * 1024;
+    let stream =
+        futures_util::stream::try_unfold((file, remaining), |(mut file, mut rem)| async move {
+            if rem == 0 {
+                return Ok::<_, std::io::Error>(None);
+            }
+            let to_read = (rem as usize).min(CHUNK_SIZE);
+            let mut buf = vec![0u8; to_read];
+            let n = file.read(&mut buf).await?;
+            if n == 0 {
+                return Ok(None);
+            }
+            buf.truncate(n);
+            rem -= n as u64;
+            Ok(Some((Bytes::from(buf), (file, rem))))
+        });
+    Body::from_stream(stream)
+}
+
+async fn serve_file_response(
     path: &Path,
     media_type: &str,
     download_filename: Option<&str>,
     immutable: bool,
     request_headers: Option<&HeaderMap>,
 ) -> Result<Response, StudioError> {
-    let meta = fs::metadata(path).map_err(|_| StudioError::not_found("file"))?;
+    let mut file = tokio::fs::File::open(path)
+        .await
+        .map_err(|_| StudioError::not_found("file"))?;
+    let meta = file
+        .metadata()
+        .await
+        .map_err(|_| StudioError::not_found("file"))?;
+    let total_len = meta.len();
     let mtime_ns = meta
         .modified()
         .ok()
         .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    let etag = format!("\"{}-{}\"", meta.len(), mtime_ns);
+    let etag = format!("\"{total_len}-{mtime_ns}\"");
 
     let cache_control = if download_filename.is_some() {
         "no-store"
@@ -144,9 +311,52 @@ fn serve_file_response(
         return Ok(resp);
     }
 
-    let bytes = fs::read(path).map_err(|_| StudioError::not_found("file"))?;
-    let mut resp = Response::new(Body::from(bytes));
+    let range = request_headers
+        .and_then(|h| h.get(header::RANGE))
+        .and_then(|v| v.to_str().ok())
+        .map(|raw| parse_byte_range(raw, total_len))
+        .unwrap_or(ByteRange::Ignore);
+
+    let mut resp = match range {
+        ByteRange::Unsatisfiable => {
+            let mut r = StatusCode::RANGE_NOT_SATISFIABLE.into_response();
+            if let Ok(cr) = HeaderValue::from_str(&format!("bytes */{total_len}")) {
+                r.headers_mut().insert(header::CONTENT_RANGE, cr);
+            }
+            r.headers_mut()
+                .insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+            r.headers_mut().insert(
+                header::CACHE_CONTROL,
+                HeaderValue::from_static(cache_control),
+            );
+            return Ok(r);
+        }
+        ByteRange::Satisfiable { start, end } => {
+            file.seek(SeekFrom::Start(start))
+                .await
+                .map_err(|_| StudioError::not_found("file"))?;
+            let length = end - start + 1;
+            let mut r = Response::new(file_body_stream(file, length));
+            *r.status_mut() = StatusCode::PARTIAL_CONTENT;
+            if let Ok(cr) = HeaderValue::from_str(&format!("bytes {start}-{end}/{total_len}")) {
+                r.headers_mut().insert(header::CONTENT_RANGE, cr);
+            }
+            if let Ok(cl) = HeaderValue::from_str(&length.to_string()) {
+                r.headers_mut().insert(header::CONTENT_LENGTH, cl);
+            }
+            r
+        }
+        ByteRange::Ignore => {
+            let mut r = Response::new(file_body_stream(file, total_len));
+            if let Ok(cl) = HeaderValue::from_str(&total_len.to_string()) {
+                r.headers_mut().insert(header::CONTENT_LENGTH, cl);
+            }
+            r
+        }
+    };
+
     let headers = resp.headers_mut();
+    headers.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
     if let Ok(ct) = HeaderValue::from_str(media_type) {
         headers.insert(header::CONTENT_TYPE, ct);
     }
@@ -236,6 +446,7 @@ pub async fn landing(
         false,
         Some(&headers),
     )
+    .await
 }
 
 pub async fn console_redirect() -> Response {
@@ -248,14 +459,15 @@ pub async fn console_root(State(state): State<AppState>) -> Result<Response, Stu
 
 pub async fn console_deep(
     State(state): State<AppState>,
-    AxumPath(_route): AxumPath<String>,
+    StudioPath(_route): StudioPath<String>,
 ) -> Result<Response, StudioError> {
     serve_console(&state).await
 }
 
 async fn serve_console(state: &AppState) -> Result<Response, StudioError> {
     let path = state.config.web_dir.join("studio.html");
-    let mut resp = serve_file_response(&path, "text/html; charset=utf-8", None, false, None)?;
+    let mut resp =
+        serve_file_response(&path, "text/html; charset=utf-8", None, false, None).await?;
     resp.headers_mut()
         .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     Ok(resp)
@@ -263,7 +475,7 @@ async fn serve_console(state: &AppState) -> Result<Response, StudioError> {
 
 pub async fn static_asset(
     State(state): State<AppState>,
-    AxumPath(rel): AxumPath<String>,
+    StudioPath(rel): StudioPath<String>,
     headers: HeaderMap,
 ) -> Result<Response, StudioError> {
     let assets_root = state
@@ -286,7 +498,7 @@ pub async fn static_asset(
         return Err(StudioError::not_found("file"));
     }
     let mime = guess_asset_mime(&resolved);
-    serve_file_response(&resolved, &mime, None, false, Some(&headers))
+    serve_file_response(&resolved, &mime, None, false, Some(&headers)).await
 }
 
 fn guess_asset_mime(path: &Path) -> String {
@@ -336,9 +548,45 @@ fn render_login_page(state: &AppState, message: &str, status: StatusCode) -> Res
     resp
 }
 
+fn is_body_limit_error(err: &(dyn std::error::Error + 'static)) -> bool {
+    let mut current: Option<&(dyn std::error::Error + 'static)> = Some(err);
+    while let Some(e) = current {
+        if e.to_string()
+            .to_ascii_lowercase()
+            .contains("length limit exceeded")
+        {
+            return true;
+        }
+        current = e.source();
+    }
+    false
+}
+
 pub async fn show_login(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    let enabled = match state.login.enabled() {
+        Ok(v) => v,
+        Err(err) => {
+            tracing::error!(error = %err, "login database lookup failed on /login");
+            return render_login_page(
+                &state,
+                "Studio could not verify sign-in status right now.",
+                StatusCode::SERVICE_UNAVAILABLE,
+            );
+        }
+    };
     let auth_cookie = get_cookie(&headers, AUTH_COOKIE).unwrap_or_default();
-    if !state.login.enabled() || state.login.valid(&auth_cookie) {
+    let valid = match state.login.valid(&auth_cookie) {
+        Ok(v) => v,
+        Err(err) => {
+            tracing::error!(error = %err, "session validation failed on /login");
+            return render_login_page(
+                &state,
+                "Studio could not verify sign-in status right now.",
+                StatusCode::SERVICE_UNAVAILABLE,
+            );
+        }
+    };
+    if (state.config.public_origin.is_none() && !enabled) || valid {
         let mut resp = Redirect::to("/studio/").into_response();
         resp.headers_mut()
             .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
@@ -347,9 +595,20 @@ pub async fn show_login(State(state): State<AppState>, headers: HeaderMap) -> Re
     render_login_page(&state, "", StatusCode::OK)
 }
 
-pub async fn sign_in(State(state): State<AppState>, headers: HeaderMap, body: Bytes) -> Response {
-    if !state.login.enabled() {
-        return Redirect::to("/studio/").into_response();
+pub async fn sign_in(State(state): State<AppState>, headers: HeaderMap, body: Body) -> Response {
+    match state.login.enabled() {
+        Ok(false) if state.config.public_origin.is_none() => {
+            return Redirect::to("/studio/").into_response();
+        }
+        Ok(_) => {}
+        Err(err) => {
+            tracing::error!(error = %err, "login database lookup failed on POST /login");
+            return render_login_page(
+                &state,
+                "Studio could not verify sign-in status right now.",
+                StatusCode::SERVICE_UNAVAILABLE,
+            );
+        }
     }
     if !same_origin(&headers, &state.config) {
         return render_login_page(
@@ -358,14 +617,51 @@ pub async fn sign_in(State(state): State<AppState>, headers: HeaderMap, body: By
             StatusCode::FORBIDDEN,
         );
     }
-    if body.len() > MAX_LOGIN_BODY_BYTES {
+    if let Some(cl) = headers
+        .get(header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.parse::<usize>().ok())
+        && cl > MAX_LOGIN_BODY_BYTES
+    {
         return render_login_page(
             &state,
             "That sign-in request is too large.",
             StatusCode::PAYLOAD_TOO_LARGE,
         );
     }
-    let Ok(body_str) = std::str::from_utf8(&body) else {
+
+    let mut raw_body = Vec::new();
+    let mut stream = body.into_data_stream();
+    while let Some(chunk_res) = stream.next().await {
+        match chunk_res {
+            Ok(chunk) => {
+                if raw_body.len().saturating_add(chunk.len()) > MAX_LOGIN_BODY_BYTES {
+                    return render_login_page(
+                        &state,
+                        "That sign-in request is too large.",
+                        StatusCode::PAYLOAD_TOO_LARGE,
+                    );
+                }
+                raw_body.extend_from_slice(&chunk);
+            }
+            Err(err) => {
+                if is_body_limit_error(&err) {
+                    return render_login_page(
+                        &state,
+                        "That sign-in request is too large.",
+                        StatusCode::PAYLOAD_TOO_LARGE,
+                    );
+                }
+                return render_login_page(
+                    &state,
+                    "Reload this page and try again.",
+                    StatusCode::BAD_REQUEST,
+                );
+            }
+        }
+    }
+
+    let Ok(body_str) = std::str::from_utf8(&raw_body) else {
         return render_login_page(
             &state,
             "Reload this page and try again.",
@@ -421,6 +717,14 @@ pub async fn sign_in(State(state): State<AppState>, headers: HeaderMap, body: By
             "Too many attempts. Try again in five minutes.",
             StatusCode::TOO_MANY_REQUESTS,
         ),
+        Err(LoginError::Database(err)) => {
+            tracing::error!(error = %err, "login authentication database failure");
+            render_login_page(
+                &state,
+                "Studio could not verify sign-in status right now.",
+                StatusCode::SERVICE_UNAVAILABLE,
+            )
+        }
         Ok(Some(token)) => {
             let secure = state.config.public_origin.is_some();
             let mut resp = Redirect::to("/studio/").into_response();
@@ -437,7 +741,7 @@ pub async fn sign_in(State(state): State<AppState>, headers: HeaderMap, body: By
             append_delete_cookie(resp.headers_mut(), CSRF_COOKIE, false, secure);
             resp
         }
-        Ok(None) | Err(_) => render_login_page(
+        Ok(None) | Err(LoginError::Config(_)) => render_login_page(
             &state,
             "Username or password is incorrect.",
             StatusCode::UNAUTHORIZED,
@@ -452,9 +756,18 @@ pub async fn sign_out(
 ) -> Result<Response, StudioError> {
     require_writer(&method, &headers, &state.config, &state.csrf)?;
     let token = get_cookie(&headers, AUTH_COOKIE).unwrap_or_default();
-    state.login.revoke(&token);
     let secure = state.config.public_origin.is_some();
-    let mut resp = Redirect::to("/login").into_response();
+    let mut resp = match state.login.revoke(&token) {
+        Ok(()) => Redirect::to("/login").into_response(),
+        Err(err) => {
+            tracing::error!(error = %err, "failed to revoke server-side session on logout");
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Studio cleared this browser's cookies, but could not revoke the server-side session.",
+            )
+                .into_response()
+        }
+    };
     resp.headers_mut()
         .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     append_delete_cookie(resp.headers_mut(), AUTH_COOKIE, true, secure);
@@ -468,7 +781,18 @@ pub async fn sign_out(
 
 pub async fn session(State(state): State<AppState>) -> Result<Response, StudioError> {
     let token = state.csrf.issue();
-    let login_enabled = state.login.enabled();
+    let login_enabled = match state.login.enabled() {
+        Ok(v) => v || state.config.public_origin.is_some(),
+        Err(_) => {
+            return Err(StudioError::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "auth_unavailable",
+                "Studio could not verify sign-in status right now.",
+                Some("Check the Studio data directory and try again."),
+                vec![],
+            ));
+        }
+    };
     let studio = state.studio.clone();
     let mut caps = run_blocking(move || studio.capabilities()).await?;
     if let Some(obj) = caps.as_object_mut() {
@@ -525,7 +849,7 @@ pub async fn create_project(
 pub async fn import_project(
     State(state): State<AppState>,
     headers: HeaderMap,
-    multipart: Multipart,
+    StudioMultipart(multipart): StudioMultipart,
 ) -> Result<Response, StudioError> {
     let (filename, payload) =
         read_multipart_field(multipart, "archive", MAX_ARCHIVE_BYTES, "archive").await?;
@@ -538,7 +862,7 @@ pub async fn import_project(
 
 pub async fn get_project(
     State(state): State<AppState>,
-    AxumPath(project_id): AxumPath<String>,
+    StudioPath(project_id): StudioPath<String>,
 ) -> Result<Response, StudioError> {
     let studio = state.studio.clone();
     let proj = run_blocking(move || studio.project(&project_id)).await?;
@@ -547,7 +871,7 @@ pub async fn get_project(
 
 pub async fn rename_project(
     State(state): State<AppState>,
-    AxumPath(project_id): AxumPath<String>,
+    StudioPath(project_id): StudioPath<String>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<Response, StudioError> {
@@ -565,7 +889,7 @@ pub async fn rename_project(
 
 pub async fn delete_project(
     State(state): State<AppState>,
-    AxumPath(project_id): AxumPath<String>,
+    StudioPath(project_id): StudioPath<String>,
 ) -> Result<Response, StudioError> {
     let studio = state.studio.clone();
     run_blocking(move || studio.delete(&project_id)).await?;
@@ -576,7 +900,7 @@ pub async fn delete_project(
 
 pub async fn validate_plan(
     State(state): State<AppState>,
-    AxumPath(project_id): AxumPath<String>,
+    StudioPath(project_id): StudioPath<String>,
     body: Bytes,
 ) -> Result<Response, StudioError> {
     let payload = parse_json_body(&body)?;
@@ -588,7 +912,7 @@ pub async fn validate_plan(
 
 pub async fn save_plan(
     State(state): State<AppState>,
-    AxumPath(project_id): AxumPath<String>,
+    StudioPath(project_id): StudioPath<String>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<Response, StudioError> {
@@ -604,7 +928,7 @@ pub async fn save_plan(
 
 pub async fn draft_plan(
     State(state): State<AppState>,
-    AxumPath(project_id): AxumPath<String>,
+    StudioPath(project_id): StudioPath<String>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<Response, StudioError> {
@@ -624,7 +948,7 @@ pub async fn draft_plan(
 
 pub async fn prepare(
     State(state): State<AppState>,
-    AxumPath(project_id): AxumPath<String>,
+    StudioPath(project_id): StudioPath<String>,
     headers: HeaderMap,
 ) -> Result<Response, StudioError> {
     let revision = revision_header(&headers)?;
@@ -635,9 +959,9 @@ pub async fn prepare(
 
 pub async fn upload_raster(
     State(state): State<AppState>,
-    AxumPath((project_id, job_id)): AxumPath<(String, String)>,
+    StudioPath((project_id, job_id)): StudioPath<(String, String)>,
     headers: HeaderMap,
-    multipart: Multipart,
+    StudioMultipart(multipart): StudioMultipart,
 ) -> Result<Response, StudioError> {
     let revision = revision_header(&headers)?;
     let (_, payload) =
@@ -651,7 +975,7 @@ pub async fn upload_raster(
 
 pub async fn render_job(
     State(state): State<AppState>,
-    AxumPath((project_id, job_id)): AxumPath<(String, String)>,
+    StudioPath((project_id, job_id)): StudioPath<(String, String)>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<Response, StudioError> {
@@ -669,7 +993,7 @@ pub async fn render_job(
 
 pub async fn render_ready(
     State(state): State<AppState>,
-    AxumPath(project_id): AxumPath<String>,
+    StudioPath(project_id): StudioPath<String>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<Response, StudioError> {
@@ -686,7 +1010,7 @@ pub async fn render_ready(
 
 pub async fn approve_candidate(
     State(state): State<AppState>,
-    AxumPath((project_id, job_id)): AxumPath<(String, String)>,
+    StudioPath((project_id, job_id)): StudioPath<(String, String)>,
     headers: HeaderMap,
 ) -> Result<Response, StudioError> {
     let revision = revision_header(&headers)?;
@@ -698,7 +1022,7 @@ pub async fn approve_candidate(
 
 pub async fn discard_candidate(
     State(state): State<AppState>,
-    AxumPath((project_id, job_id)): AxumPath<(String, String)>,
+    StudioPath((project_id, job_id)): StudioPath<(String, String)>,
 ) -> Result<Response, StudioError> {
     let studio = state.studio.clone();
     let updated = run_blocking(move || studio.discard_candidate(&project_id, &job_id)).await?;
@@ -707,11 +1031,12 @@ pub async fn discard_candidate(
 
 pub async fn candidate_png(
     State(state): State<AppState>,
-    AxumPath((project_id, job_id)): AxumPath<(String, String)>,
+    StudioPath((project_id, job_id)): StudioPath<(String, String)>,
+    headers: HeaderMap,
 ) -> Result<Response, StudioError> {
     let studio = state.studio.clone();
     let path = run_blocking(move || studio.candidate_file(&project_id, &job_id)).await?;
-    let mut resp = serve_file_response(&path, "image/png", None, false, None)?;
+    let mut resp = serve_file_response(&path, "image/png", None, false, Some(&headers)).await?;
     resp.headers_mut()
         .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     Ok(resp)
@@ -721,7 +1046,7 @@ pub async fn candidate_png(
 
 pub async fn panel_review_context(
     State(state): State<AppState>,
-    AxumPath((project_id, panel_id)): AxumPath<(String, String)>,
+    StudioPath((project_id, panel_id)): StudioPath<(String, String)>,
 ) -> Result<Response, StudioError> {
     let studio = state.studio.clone();
     let ctx = run_blocking(move || studio.panel_review_context(&project_id, &panel_id)).await?;
@@ -730,7 +1055,7 @@ pub async fn panel_review_context(
 
 pub async fn review_panel(
     State(state): State<AppState>,
-    AxumPath((project_id, panel_id)): AxumPath<(String, String)>,
+    StudioPath((project_id, panel_id)): StudioPath<(String, String)>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<Response, StudioError> {
@@ -745,7 +1070,7 @@ pub async fn review_panel(
 
 pub async fn auto_review_panel(
     State(state): State<AppState>,
-    AxumPath((project_id, panel_id)): AxumPath<(String, String)>,
+    StudioPath((project_id, panel_id)): StudioPath<(String, String)>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<Response, StudioError> {
@@ -764,7 +1089,7 @@ pub async fn auto_review_panel(
 
 pub async fn compose(
     State(state): State<AppState>,
-    AxumPath(project_id): AxumPath<String>,
+    StudioPath(project_id): StudioPath<String>,
     headers: HeaderMap,
 ) -> Result<Response, StudioError> {
     let revision = revision_header(&headers)?;
@@ -775,7 +1100,7 @@ pub async fn compose(
 
 pub async fn page_review_context(
     State(state): State<AppState>,
-    AxumPath((project_id, number)): AxumPath<(String, u64)>,
+    StudioPath((project_id, number)): StudioPath<(String, u64)>,
 ) -> Result<Response, StudioError> {
     let studio = state.studio.clone();
     let ctx = run_blocking(move || studio.page_review_context(&project_id, number)).await?;
@@ -784,7 +1109,7 @@ pub async fn page_review_context(
 
 pub async fn review_page(
     State(state): State<AppState>,
-    AxumPath((project_id, number)): AxumPath<(String, u64)>,
+    StudioPath((project_id, number)): StudioPath<(String, u64)>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<Response, StudioError> {
@@ -798,7 +1123,7 @@ pub async fn review_page(
 
 pub async fn auto_review_page(
     State(state): State<AppState>,
-    AxumPath((project_id, number)): AxumPath<(String, u64)>,
+    StudioPath((project_id, number)): StudioPath<(String, u64)>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<Response, StudioError> {
@@ -817,7 +1142,7 @@ pub async fn auto_review_page(
 
 pub async fn finalize(
     State(state): State<AppState>,
-    AxumPath(project_id): AxumPath<String>,
+    StudioPath(project_id): StudioPath<String>,
     headers: HeaderMap,
 ) -> Result<Response, StudioError> {
     let revision = revision_header(&headers)?;
@@ -828,7 +1153,8 @@ pub async fn finalize(
 
 pub async fn export_archive(
     State(state): State<AppState>,
-    AxumPath(project_id): AxumPath<String>,
+    StudioPath(project_id): StudioPath<String>,
+    headers: HeaderMap,
 ) -> Result<Response, StudioError> {
     let studio = state.studio.clone();
     let path = run_blocking(move || studio.export_archive(&project_id)).await?;
@@ -837,7 +1163,14 @@ pub async fn export_archive(
         .and_then(|n| n.to_str())
         .unwrap_or("archive.comic-sol-handoff")
         .to_string();
-    serve_file_response(&path, "application/octet-stream", Some(&name), false, None)
+    serve_file_response(
+        &path,
+        "application/octet-stream",
+        Some(&name),
+        false,
+        Some(&headers),
+    )
+    .await
 }
 
 // files, thumbs, runs, activity, validation ---------------------------------
@@ -851,8 +1184,8 @@ pub struct FileQuery {
 
 pub async fn project_file(
     State(state): State<AppState>,
-    AxumPath((project_id, relative)): AxumPath<(String, String)>,
-    Query(query): Query<FileQuery>,
+    StudioPath((project_id, relative)): StudioPath<(String, String)>,
+    StudioQuery(query): StudioQuery<FileQuery>,
     headers: HeaderMap,
 ) -> Result<Response, StudioError> {
     let studio = state.studio.clone();
@@ -865,9 +1198,9 @@ pub async fn project_file(
     };
     if query.download != 0 {
         let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("file");
-        return serve_file_response(&path, media_type, Some(name), false, None);
+        return serve_file_response(&path, media_type, Some(name), false, Some(&headers)).await;
     }
-    serve_file_response(&path, media_type, None, query.r.is_some(), Some(&headers))
+    serve_file_response(&path, media_type, None, query.r.is_some(), Some(&headers)).await
 }
 
 #[derive(Debug, Deserialize)]
@@ -882,19 +1215,19 @@ fn default_thumb_width() -> u32 {
 
 pub async fn thumbnail(
     State(state): State<AppState>,
-    AxumPath((project_id, relative)): AxumPath<(String, String)>,
-    Query(query): Query<ThumbQuery>,
+    StudioPath((project_id, relative)): StudioPath<(String, String)>,
+    StudioQuery(query): StudioQuery<ThumbQuery>,
     headers: HeaderMap,
 ) -> Result<Response, StudioError> {
     let studio = state.studio.clone();
     let width = query.w;
     let path = run_blocking(move || studio.thumbnail(&project_id, &relative, width)).await?;
-    serve_file_response(&path, "image/webp", None, false, Some(&headers))
+    serve_file_response(&path, "image/webp", None, false, Some(&headers)).await
 }
 
 pub async fn get_run(
     State(state): State<AppState>,
-    AxumPath((project_id, run_id)): AxumPath<(String, String)>,
+    StudioPath((project_id, run_id)): StudioPath<(String, String)>,
 ) -> Result<Response, StudioError> {
     let studio = state.studio.clone();
     let rec = run_blocking(move || studio.run(&project_id, &run_id)).await?;
@@ -906,7 +1239,7 @@ pub async fn get_run(
 
 pub async fn activity(
     State(state): State<AppState>,
-    AxumPath(project_id): AxumPath<String>,
+    StudioPath(project_id): StudioPath<String>,
 ) -> Result<Response, StudioError> {
     let studio = state.studio.clone();
     let act = run_blocking(move || studio.activity(&project_id)).await?;
@@ -915,7 +1248,7 @@ pub async fn activity(
 
 pub async fn validation(
     State(state): State<AppState>,
-    AxumPath(project_id): AxumPath<String>,
+    StudioPath(project_id): StudioPath<String>,
 ) -> Result<Response, StudioError> {
     let studio = state.studio.clone();
     let issues = run_blocking(move || studio.validation(&project_id)).await?;

@@ -17,7 +17,7 @@ use std::env;
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
@@ -241,9 +241,12 @@ pub fn run_cli_with_timeout(
     Err(NativeGatewayError::from_envelope(envelope))
 }
 
+type WriteReq = (Vec<u8>, mpsc::SyncSender<std::io::Result<()>>);
+
 struct RunningProcess {
     child: Child,
-    stdin: ChildStdin,
+    write_tx: Option<mpsc::SyncSender<WriteReq>>,
+    writer: Option<JoinHandle<()>>,
     lines: Receiver<Option<Vec<u8>>>,
     reader: Option<JoinHandle<()>>,
     stderr_drainer: Option<JoinHandle<()>>,
@@ -403,6 +406,19 @@ impl NativeClient {
         })?;
         let stderr = child.stderr.take();
 
+        let (write_tx, write_rx) = mpsc::sync_channel::<WriteReq>(1);
+        let writer = thread::spawn(move || {
+            let mut stdin = stdin;
+            while let Ok((payload, ack)) = write_rx.recv() {
+                let res = stdin.write_all(&payload).and_then(|()| stdin.flush());
+                let ok = res.is_ok();
+                let _ = ack.send(res);
+                if !ok {
+                    break;
+                }
+            }
+        });
+
         let (tx, rx) = mpsc::channel::<Option<Vec<u8>>>();
         let reader = thread::spawn(move || {
             let mut buf_reader = BufReader::new(stdout);
@@ -432,7 +448,8 @@ impl NativeClient {
 
         Ok(RunningProcess {
             child,
-            stdin,
+            write_tx: Some(write_tx),
+            writer: Some(writer),
             lines: rx,
             reader: Some(reader),
             stderr_drainer,
@@ -446,30 +463,40 @@ impl NativeClient {
         request_id: u64,
         timeout: Duration,
     ) -> Result<Value, RoundTripErr> {
-        let proc = guard.process.as_mut().ok_or_else(|| {
-            RoundTripErr::Eof(NativeGatewayError::unavailable(
-                "native gateway process is unavailable",
-            ))
-        })?;
+        let deadline = Instant::now() + timeout;
+        let mut payload = Vec::with_capacity(frame.len() + 1);
+        payload.extend_from_slice(frame);
+        payload.push(b'\n');
 
-        if proc.stdin.write_all(frame).is_err()
-            || proc.stdin.write_all(b"\n").is_err()
-            || proc.stdin.flush().is_err()
+        let (ack_tx, ack_rx) = mpsc::sync_channel(1);
         {
-            return Err(RoundTripErr::Eof(NativeGatewayError::unavailable(
-                "native gateway process is unavailable",
-            )));
+            let proc = guard.process.as_mut().ok_or_else(|| {
+                RoundTripErr::Eof(NativeGatewayError::unavailable(
+                    "native gateway process is unavailable",
+                ))
+            })?;
+            let Some(tx) = proc.write_tx.as_ref() else {
+                return Err(RoundTripErr::Eof(NativeGatewayError::unavailable(
+                    "native gateway process is unavailable",
+                )));
+            };
+            if tx.send((payload, ack_tx)).is_err() {
+                return Err(RoundTripErr::Eof(NativeGatewayError::unavailable(
+                    "native gateway process is unavailable",
+                )));
+            }
         }
 
-        let line = match proc.lines.recv_timeout(timeout) {
-            Ok(Some(line)) => line,
-            Ok(None) => {
+        let write_remaining = deadline.saturating_duration_since(Instant::now());
+        match ack_rx.recv_timeout(write_remaining) {
+            Ok(Ok(())) => {}
+            Ok(Err(_)) | Err(RecvTimeoutError::Disconnected) => {
                 return Err(RoundTripErr::Eof(NativeGatewayError::unavailable(
-                    "native gateway process closed its output",
+                    "native gateway process is unavailable",
                 )));
             }
             Err(RecvTimeoutError::Timeout) => {
-                discard_process(&mut guard.process);
+                kill_and_discard_process(&mut guard.process);
                 return Err(RoundTripErr::Fatal(NativeGatewayError::from_envelope(
                     serde_json::json!({
                         "error": {
@@ -480,23 +507,52 @@ impl NativeClient {
                     }),
                 )));
             }
-            Err(RecvTimeoutError::Disconnected) => {
-                return Err(RoundTripErr::Eof(NativeGatewayError::unavailable(
-                    "native gateway process closed its output",
-                )));
+        }
+
+        let read_remaining = deadline.saturating_duration_since(Instant::now());
+        let line = {
+            let proc = guard.process.as_mut().ok_or_else(|| {
+                RoundTripErr::Eof(NativeGatewayError::unavailable(
+                    "native gateway process is unavailable",
+                ))
+            })?;
+            match proc.lines.recv_timeout(read_remaining) {
+                Ok(Some(line)) => line,
+                Ok(None) => {
+                    return Err(RoundTripErr::Eof(NativeGatewayError::unavailable(
+                        "native gateway process closed its output",
+                    )));
+                }
+                Err(RecvTimeoutError::Timeout) => {
+                    kill_and_discard_process(&mut guard.process);
+                    return Err(RoundTripErr::Fatal(NativeGatewayError::from_envelope(
+                        serde_json::json!({
+                            "error": {
+                                "code": "CS-LOCK-001",
+                                "category": "timeout",
+                                "message": "native gateway request timed out",
+                            }
+                        }),
+                    )));
+                }
+                Err(RecvTimeoutError::Disconnected) => {
+                    return Err(RoundTripErr::Eof(NativeGatewayError::unavailable(
+                        "native gateway process closed its output",
+                    )));
+                }
             }
         };
 
         if line.len() > MAX_FRAME_BYTES + 1
             || (line.len() == MAX_FRAME_BYTES + 1 && !line.ends_with(b"\n"))
         {
-            discard_process(&mut guard.process);
+            kill_and_discard_process(&mut guard.process);
             return Err(RoundTripErr::Fatal(NativeGatewayError::resource_limit(
                 "the Studio JSON frame limit",
             )));
         }
         if !line.ends_with(b"\n") {
-            discard_process(&mut guard.process);
+            kill_and_discard_process(&mut guard.process);
             return Err(RoundTripErr::Fatal(NativeGatewayError::unavailable(
                 "native gateway returned a truncated frame",
             )));
@@ -505,7 +561,7 @@ impl NativeClient {
         let envelope: Value = match serde_json::from_slice(&line) {
             Ok(val) => val,
             Err(_) => {
-                discard_process(&mut guard.process);
+                kill_and_discard_process(&mut guard.process);
                 return Err(RoundTripErr::Fatal(NativeGatewayError::unavailable(
                     "native gateway returned a malformed frame",
                 )));
@@ -513,19 +569,19 @@ impl NativeClient {
         };
 
         let Some(obj) = envelope.as_object() else {
-            discard_process(&mut guard.process);
+            kill_and_discard_process(&mut guard.process);
             return Err(RoundTripErr::Fatal(NativeGatewayError::unavailable(
                 "native gateway returned a malformed envelope",
             )));
         };
         if !obj.contains_key("ok") {
-            discard_process(&mut guard.process);
+            kill_and_discard_process(&mut guard.process);
             return Err(RoundTripErr::Fatal(NativeGatewayError::unavailable(
                 "native gateway returned a malformed envelope",
             )));
         }
         if obj.get("id").and_then(Value::as_u64) != Some(request_id) {
-            discard_process(&mut guard.process);
+            kill_and_discard_process(&mut guard.process);
             return Err(RoundTripErr::Fatal(NativeGatewayError::unavailable(
                 "native gateway response id mismatch",
             )));
@@ -590,8 +646,8 @@ fn discard_process(slot: &mut Option<RunningProcess>) {
     let Some(mut running) = slot.take() else {
         return;
     };
-    // Close stdin first to signal clean EOF exit.
-    drop(running.stdin);
+    // Close write channel first so the writer exits and drops stdin (clean EOF).
+    drop(running.write_tx.take());
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
         match running.child.try_wait() {
@@ -612,6 +668,29 @@ fn discard_process(slot: &mut Option<RunningProcess>) {
         }
     }
     drop(running.lines);
+    if let Some(handle) = running.writer.take() {
+        let _ = handle.join();
+    }
+    if let Some(handle) = running.reader.take() {
+        let _ = handle.join();
+    }
+    if let Some(handle) = running.stderr_drainer.take() {
+        let _ = handle.join();
+    }
+}
+
+fn kill_and_discard_process(slot: &mut Option<RunningProcess>) {
+    let Some(mut running) = slot.take() else {
+        return;
+    };
+    // Kill and reap child first so any blocked stdin write or stdout read immediately breaks.
+    let _ = running.child.kill();
+    let _ = running.child.wait();
+    drop(running.write_tx.take());
+    drop(running.lines);
+    if let Some(handle) = running.writer.take() {
+        let _ = handle.join();
+    }
     if let Some(handle) = running.reader.take() {
         let _ = handle.join();
     }

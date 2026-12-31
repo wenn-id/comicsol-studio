@@ -8,8 +8,8 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
 
 use rand::RngCore;
 use rand::rngs::OsRng;
@@ -19,10 +19,9 @@ use sha2::{Digest, Sha256};
 use tempfile::TempDir;
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
-use walkdir::WalkDir;
 
 use crate::engine::client::{NativeClient, client_for, probe_binary, resolve_binary, run_cli};
-use crate::engine::protocol::{EngineError, canonical_bytes};
+use crate::engine::protocol::{EngineError, NativeGatewayError, canonical_bytes};
 
 pub const PLAN_FILES: &[(&str, &str)] = &[
     ("storyPlan", "plan/story-plan.json"),
@@ -82,62 +81,101 @@ pub fn utc_now() -> String {
         .unwrap_or_else(|_| "1970-01-01T00:00:00Z".to_string())
 }
 
-fn studio_meta_cache() -> &'static Mutex<Option<Value>> {
-    static CACHE: OnceLock<Mutex<Option<Value>>> = OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(None))
+pub const SUPPORTED_PROTOCOL_VERSION: &str = "1.0";
+pub const SUPPORTED_ENGINE_VERSION_PREFIX: &str = "2.0.";
+pub const META_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
+
+fn studio_meta_cache() -> &'static Mutex<HashMap<PathBuf, Value>> {
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, Value>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-/// Query `studio.meta` once from the pinned native binary and cache it.
+fn validate_studio_meta(data: &Value) -> Result<(), EngineError> {
+    let Some(obj) = data.as_object() else {
+        return Err(EngineError::Unavailable(
+            "native comic-sol studio.meta payload is invalid".to_string(),
+        ));
+    };
+    let protocol = obj
+        .get("protocol_version")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if protocol != SUPPORTED_PROTOCOL_VERSION {
+        return Err(EngineError::Unavailable(format!(
+            "unsupported native comic-sol studio protocol version {protocol:?} (expected {SUPPORTED_PROTOCOL_VERSION:?})"
+        )));
+    }
+    let version = obj
+        .get("engine_version")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if !version.starts_with(SUPPORTED_ENGINE_VERSION_PREFIX) {
+        return Err(EngineError::Unavailable(format!(
+            "unsupported native comic-sol engine version {version:?} (expected {SUPPORTED_ENGINE_VERSION_PREFIX}*)"
+        )));
+    }
+    let has_panel_checks = obj
+        .get("panel_check_ids")
+        .and_then(Value::as_array)
+        .is_some_and(|a| !a.is_empty());
+    let has_page_checks = obj
+        .get("page_check_ids")
+        .and_then(Value::as_array)
+        .is_some_and(|a| !a.is_empty());
+    let has_archive_suffix = obj
+        .get("archive_suffix")
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.is_empty());
+    if !has_panel_checks || !has_page_checks || !has_archive_suffix {
+        return Err(EngineError::Unavailable(
+            "native comic-sol studio.meta response is missing required capabilities".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+/// Perform a bounded `studio.meta` handshake against `binary` and verify protocol & engine version.
+pub fn verify_engine_binary(binary: &Path, timeout: Duration) -> Result<Value, EngineError> {
+    let resolved = binary
+        .canonicalize()
+        .unwrap_or_else(|_| binary.to_path_buf());
+    probe_binary(&resolved).map_err(|e| EngineError::Unavailable(e.message.clone()))?;
+    let temp = TempDir::with_prefix("comicsol-meta-")?;
+    let root = temp.path().canonicalize()?;
+    let client = NativeClient::new(resolved.clone(), root);
+    let result = client.call_with_timeout("studio.meta", json!({}), timeout, false);
+    client.close();
+    let data = result.map_err(|e| {
+        EngineError::Unavailable(format!(
+            "native comic-sol studio gateway handshake failed: {}",
+            e.message
+        ))
+    })?;
+    validate_studio_meta(&data)?;
+    let mut guard = studio_meta_cache().lock().expect("meta lock");
+    guard.insert(resolved, data.clone());
+    Ok(data)
+}
+
+/// Verify the configured `comic-sol` binary supports the required Studio gateway protocol & version.
+pub fn verify_engine_ready() -> Result<Value, EngineError> {
+    let binary = resolve_binary().map_err(|e| EngineError::Unavailable(e.message.clone()))?;
+    verify_engine_binary(&binary, META_HANDSHAKE_TIMEOUT)
+}
+
+/// Query `studio.meta` once per resolved binary via the bounded NDJSON protocol and cache it.
 fn studio_meta() -> Result<Value, EngineError> {
+    let binary = resolve_binary().map_err(|e| EngineError::Unavailable(e.message.clone()))?;
+    let resolved = binary
+        .canonicalize()
+        .unwrap_or_else(|_| binary.to_path_buf());
     {
         let guard = studio_meta_cache().lock().expect("meta lock");
-        if let Some(meta) = guard.as_ref() {
+        if let Some(meta) = guard.get(&resolved) {
             return Ok(meta.clone());
         }
     }
-    let binary = resolve_binary().map_err(|e| EngineError::Unavailable(e.message.clone()))?;
-    probe_binary(&binary).map_err(|e| EngineError::Unavailable(e.message.clone()))?;
-    let temp = TempDir::with_prefix("comicsol-meta-")?;
-    let root = temp.path().canonicalize()?;
-    let request = b"{\"id\":1,\"op\":\"studio.meta\",\"params\":{}}\n";
-    let mut child = Command::new(&binary)
-        .args(["studio", "--root"])
-        .arg(&root)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| EngineError::Unavailable(format!("native studio.meta probe failed: {e}")))?;
-    if let Some(mut stdin) = child.stdin.take() {
-        use std::io::Write;
-        let _ = stdin.write_all(request);
-    }
-    let output = child
-        .wait_with_output()
-        .map_err(|e| EngineError::Unavailable(format!("native studio.meta probe failed: {e}")))?;
-    let first_line = output
-        .stdout
-        .split(|&b| b == b'\n')
-        .next()
-        .unwrap_or_default();
-    let envelope: Value = serde_json::from_slice(first_line).map_err(|_| {
-        EngineError::Unavailable("native comic-sol studio.meta returned invalid JSON".to_string())
-    })?;
-    if envelope.get("ok").and_then(Value::as_bool) != Some(true) {
-        return Err(EngineError::Unavailable(
-            "native comic-sol studio.meta probe failed".to_string(),
-        ));
-    }
-    let data = envelope
-        .get("data")
-        .filter(|v| v.is_object())
-        .cloned()
-        .ok_or_else(|| {
-            EngineError::Unavailable("native comic-sol studio.meta payload is invalid".to_string())
-        })?;
-    let mut guard = studio_meta_cache().lock().expect("meta lock");
-    *guard = Some(data.clone());
-    Ok(data)
+    verify_engine_binary(&resolved, META_HANDSHAKE_TIMEOUT)
 }
 
 pub fn engine_version() -> Result<String, EngineError> {
@@ -496,20 +534,42 @@ pub fn storyboard_panels(storyboard: Option<&Value>) -> Vec<Value> {
 }
 
 /// Content digest of the project's regular files, ignoring lock/transaction internals.
+///
+/// Matches Python's `os.walk` traversal order verbatim: in each directory, sorted regular
+/// files are hashed before descending into sorted child directories, preserving exact
+/// fingerprints across Python <-> Rust upgrades and rollbacks.
 pub fn fingerprint(root: &Path) -> Result<String, EngineError> {
+    let mut digest = Sha256::new();
+    let mut buf = [0u8; 65536];
+    walk_fingerprint(root, root, &mut digest, &mut buf)?;
+    Ok(hex::encode(digest.finalize()))
+}
+
+fn walk_fingerprint(
+    base: &Path,
+    dir: &Path,
+    digest: &mut Sha256,
+    buf: &mut [u8],
+) -> Result<(), EngineError> {
+    let mut subdirs: Vec<(String, PathBuf)> = Vec::new();
     let mut files: Vec<(String, PathBuf, u64)> = Vec::new();
-    for entry in WalkDir::new(root).follow_links(false) {
-        let entry = entry.map_err(|e| EngineError::Io(std::io::Error::other(e.to_string())))?;
+
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let name = entry.file_name().to_string_lossy().into_owned();
         let path = entry.path();
-        if path == root {
-            continue;
+        let meta = fs::symlink_metadata(&path)?;
+        if meta.file_type().is_dir() {
+            subdirs.push((name, path));
+        } else if meta.file_type().is_file() {
+            files.push((name, path, meta.len()));
         }
-        let meta = fs::symlink_metadata(path)?;
-        if !meta.file_type().is_file() {
-            continue;
-        }
+    }
+
+    files.sort_by(|a, b| a.0.cmp(&b.0));
+    for (_, path, size) in files {
         let rel = path
-            .strip_prefix(root)
+            .strip_prefix(base)
             .map_err(|e| EngineError::Io(std::io::Error::other(e.to_string())))?;
         let rel_posix = rel
             .components()
@@ -519,17 +579,10 @@ pub fn fingerprint(root: &Path) -> Result<String, EngineError> {
         if rel_posix.starts_with(".comic-sol.lock") || rel_posix.starts_with("logs/transactions/") {
             continue;
         }
-        files.push((rel_posix, path.to_path_buf(), meta.len()));
-    }
-    files.sort_by(|a, b| a.0.cmp(&b.0));
-
-    let mut digest = Sha256::new();
-    let mut buf = [0u8; 65536];
-    for (rel_posix, path, size) in files {
         digest.update(format!("{rel_posix}\0{size}\0").as_bytes());
         let mut handle = File::open(&path)?;
         loop {
-            let n = handle.read(&mut buf)?;
+            let n = handle.read(buf)?;
             if n == 0 {
                 break;
             }
@@ -537,7 +590,12 @@ pub fn fingerprint(root: &Path) -> Result<String, EngineError> {
         }
         digest.update(b"\0");
     }
-    Ok(hex::encode(digest.finalize()))
+
+    subdirs.sort_by(|a, b| a.0.cmp(&b.0));
+    for (_, subdir) in subdirs {
+        walk_fingerprint(base, &subdir, digest, buf)?;
+    }
+    Ok(())
 }
 
 fn panel_review_counts(root: &Path, current_manifest: &Value) -> Value {
@@ -2156,7 +2214,7 @@ pub fn panel_review_context(root: &Path, panel_id: &str) -> Result<Value, Engine
     }))
 }
 
-fn stale_panel_ids(root: &Path) -> Result<HashSet<String>, EngineError> {
+pub fn stale_panel_ids(root: &Path) -> Result<HashSet<String>, EngineError> {
     let issues: Vec<Value> = if let Some((client, storage_name)) = studio_binding(root)? {
         let data = client
             .call(
@@ -2169,15 +2227,27 @@ fn stale_panel_ids(root: &Path) -> Result<HashSet<String>, EngineError> {
             .and_then(|q| q.get("issues"))
             .and_then(Value::as_array)
             .cloned()
-            .unwrap_or_default()
+            .ok_or_else(|| {
+                EngineError::Unavailable(
+                    "native project.run_qa returned an unexpected payload".to_string(),
+                )
+            })?
     } else {
         let root_str = root.canonicalize()?.to_string_lossy().into_owned();
         let env = run_cli(&["validate", "--stage", "panels", &root_str], true)
             .map_err(|e| EngineError::from_gateway(None, e))?;
-        env.get("data")
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default()
+        if let Some(arr) = env.get("data").and_then(Value::as_array) {
+            arr.clone()
+        } else if env.get("ok").and_then(Value::as_bool) != Some(true) {
+            return Err(EngineError::from_gateway(
+                None,
+                NativeGatewayError::from_envelope(env),
+            ));
+        } else {
+            return Err(EngineError::Unavailable(
+                "native validate returned an unexpected payload".to_string(),
+            ));
+        }
     };
 
     let mut stale = HashSet::new();
@@ -2192,7 +2262,11 @@ fn stale_panel_ids(root: &Path) -> Result<HashSet<String>, EngineError> {
     Ok(stale)
 }
 
-pub fn panel_decision(root: &Path, panel_id: &str) -> Option<String> {
+pub fn panel_decision_with_stale(
+    root: &Path,
+    panel_id: &str,
+    stale: &HashSet<String>,
+) -> Option<String> {
     let rel = format!("qa/panels/{panel_id}.json");
     if !exists(root, &rel) {
         return None;
@@ -2206,13 +2280,19 @@ pub fn panel_decision(root: &Path, panel_id: &str) -> Option<String> {
     if !matches!(decision, "accept" | "accept-warning" | "regenerate") {
         return Some("stale".to_string());
     }
-    if stale_panel_ids(root)
-        .map(|s| s.contains(panel_id))
-        .unwrap_or(false)
-    {
+    if stale.contains(panel_id) {
         return Some("stale".to_string());
     }
     Some(decision.to_string())
+}
+
+pub fn panel_decision(root: &Path, panel_id: &str) -> Result<Option<String>, EngineError> {
+    let rel = format!("qa/panels/{panel_id}.json");
+    if !exists(root, &rel) {
+        return Ok(None);
+    }
+    let stale = stale_panel_ids(root)?;
+    Ok(panel_decision_with_stale(root, panel_id, &stale))
 }
 
 pub fn panels_accepted(root: &Path) -> Result<bool, EngineError> {
