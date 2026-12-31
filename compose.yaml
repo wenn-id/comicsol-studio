@@ -1,0 +1,44 @@
+services:
+  comicsol-studio:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: comicsol-studio:local
+    restart: unless-stopped
+    ports:
+      # Publish on host loopback only, matching COMICSOL_STUDIO_PORT so HostGuard
+      # accepts the browser's Host header verbatim. Never expose 0.0.0.0 directly
+      # without TLS termination and Studio owner login (--set-login).
+      - "127.0.0.1:${COMICSOL_STUDIO_PORT:-8766}:${COMICSOL_STUDIO_PORT:-8766}"
+    environment:
+      COMICSOL_STUDIO_DATA_ROOT: /var/lib/comicsol-studio
+      COMICSOL_STUDIO_HOST: 0.0.0.0
+      COMICSOL_STUDIO_ALLOW_BRIDGE_BIND: "1"
+      COMICSOL_STUDIO_PORT: "${COMICSOL_STUDIO_PORT:-8766}"
+      RUST_LOG: "${RUST_LOG:-info}"
+      # Optional public origin (set in .env; requires --set-login before enabling):
+      COMICSOL_STUDIO_PUBLIC_ORIGIN: "${COMICSOL_STUDIO_PUBLIC_ORIGIN:-}"
+      # Optional provider keys and model overrides (set in .env, never commit secrets):
+      OPENAI_API_KEY: "${OPENAI_API_KEY:-}"
+      ANTHROPIC_API_KEY: "${ANTHROPIC_API_KEY:-}"
+      COMICSOL_STUDIO_OPENAI_IMAGE_MODEL: "${COMICSOL_STUDIO_OPENAI_IMAGE_MODEL:-}"
+      COMICSOL_STUDIO_OPENAI_TEXT_MODEL: "${COMICSOL_STUDIO_OPENAI_TEXT_MODEL:-}"
+      COMICSOL_STUDIO_ANTHROPIC_TEXT_MODEL: "${COMICSOL_STUDIO_ANTHROPIC_TEXT_MODEL:-}"
+    volumes:
+      - comicsol_studio_data:/var/lib/comicsol-studio
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    pids_limit: 256
+    mem_limit: 2g
+    cpus: 2.0
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/comicsol-studio", "healthcheck"]
+      interval: 30s
+      timeout: 5s
+      start_period: 10s
+      retries: 3
+
+volumes:
+  comicsol_studio_data:

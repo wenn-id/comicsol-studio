@@ -1,0 +1,43 @@
+{
+  "characters": [
+    {
+      "avoid": [
+        "logos",
+        "generated text"
+      ],
+      "id": "ilya",
+      "immutable_traits": {
+        "face": "long face with soft dark eyes",
+        "hair": "short wind-tossed curls",
+        "invariants": [
+          "patched green overshirt",
+          "red gardening gloves"
+        ],
+        "silhouette": "slender figure with rolled sleeves"
+      },
+      "proportions": {
+        "build": "slender figure with rolled sleeves",
+        "notes": []
+      },
+      "reference_views": [
+        {
+          "path": "references/characters/ilya.png",
+          "view": "canonical"
+        }
+      ],
+      "source_fingerprint_sha256": "4c8dc4ed363ee487dc6b4ffb6cc922abb53462f057df822da49f5b5b89683cab",
+      "wardrobe": {
+        "accessories": [
+          "small metal watering can"
+        ],
+        "base": "patched green overshirt and charcoal trousers",
+        "palette": [
+          "sage green",
+          "warm gray",
+          "brick red"
+        ]
+      }
+    }
+  ],
+  "schema_version": "1.0"
+}

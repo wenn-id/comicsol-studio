@@ -1,70 +1,56 @@
-# Production deployment: comicsol.com
+# Production Deployment: comicsol.com
 
 Two independent surfaces:
 - `comicsol.com` — public, *static landing only*, deployed via Cloudflare Pages.
-- `studio.comicsol.com` — single-creator application, VPS + Cloudflare Tunnel + Studio password login.
+- `studio.comicsol.com` — single-creator Rust application, VPS + Cloudflare Tunnel + Studio password login.
+
+No Python runtime is required on the VPS or in containers.
 
 ## 1. Prerequisites
 
-Prepare an Ubuntu host with working APT, Git, curl, enough storage for PNG/PDF,
-and SSH. Ubuntu 26.04 ships Python 3.14, while the project's CI tests use 3.11.
-Install isolated Python 3.11 via uv into /opt/comicsol-python; do not replace
-the system interpreter. Add 2FA to GitHub and Cloudflare accounts. Restrict SSH
-to your IP, use SSH keys, and do not open port 8766.
-Don't upload tokens or the environment file to Git.
+Prepare an Ubuntu host with Git, curl, Rust `1.101.0` (or prebuilt release binaries), enough
+storage for PNG/PDF assets, and SSH. Restrict SSH to your IP, use SSH keys, and do not expose
+port `8766` publicly. Never commit tokens or environment files to Git.
 
-## 2. VPS setup
-
-Run on the VPS as the SSH user with sudo privileges.
-Keep the Python runtime in /opt, readable by the restricted service user:
+## 2. VPS Setup (Rust Binary + systemd)
 
 ```bash
-sudo apt update
-sudo apt install -y git curl ca-certificates
-curl -LsSf https://astral.sh/uv/install.sh | sh
-export PATH="$HOME/.local/bin:$PATH"
-sudo install -d -o "$USER" -g "$USER" -m 755 /opt/comicsol-python
-UV_PYTHON_INSTALL_DIR=/opt/comicsol-python uv python install 3.11
-
 sudo useradd --system --home-dir /var/lib/comicsol-studio --shell /usr/sbin/nologin comicsol
 sudo install -d -o comicsol -g comicsol -m 700 /var/lib/comicsol-studio
 sudo install -d -m 700 /etc/comicsol-studio
-sudo git clone https://github.com/wenn-id/comicsol-studio.git /opt/comicsol-studio
-sudo chown -R "$USER":"$USER" /opt/comicsol-studio
+
+# Install the pinned native comic-sol engine binary (matching ENGINE_COMMIT)
+sudo install -m 0755 /path/to/comic-sol /usr/local/bin/comic-sol
+
+# Build and install the Rust Studio binary and static web/ assets
+git clone https://github.com/wenn-id/comicsol-studio.git /opt/comicsol-studio
 cd /opt/comicsol-studio
-UV_PYTHON_INSTALL_DIR=/opt/comicsol-python uv venv --python 3.11 .venv
-uv pip install --python .venv/bin/python .
-.venv/bin/python --version
+cargo build --release --locked --bin comicsol-studio
+sudo install -m 0755 target/release/comicsol-studio /usr/local/bin/comicsol-studio
+sudo install -d -m 0755 /usr/local/share/comicsol-studio
+sudo cp -a web /usr/local/share/comicsol-studio/web
 ```
 
-Use the reviewed deployment revision. The service account writes to /var/lib/comicsol-studio,
-not to the source checkout or the Python runtime.
-
-Create `/etc/comicsol-studio/environment` (mode 600, root-owned) with:
+Create `/etc/comicsol-studio/environment` (mode `0600`, root-owned):
 
 ```dotenv
 COMIC_SOL_BIN=/usr/local/bin/comic-sol
+COMICSOL_STUDIO_WEB_DIR=/usr/local/share/comicsol-studio/web
 COMICSOL_STUDIO_PUBLIC_ORIGIN=https://studio.comicsol.com
-# Optional, keep provider secrets on the VPS only:
+RUST_LOG=info
+# Optional provider secrets (keep on VPS only):
 # OPENAI_API_KEY=...
 # ANTHROPIC_API_KEY=...
 ```
 
-Install the pinned native `comic-sol` binary (built from `wenn-id/comicsol` at
-`ENGINE_COMMIT`) at `/usr/local/bin/comic-sol` (mode `0755`). For containerized
-deployment with Docker Compose, see
-[container deployment instructions](../docs/container-deployment.md).
-
-Install the unit and start Studio:
+Configure the owner login and start the service:
 
 ```bash
-# Set the username and password interactively as the service user.
-# Passwords are hidden, must have at least 12 characters, and are stored only as salted hashes.
-sudo -u comicsol /opt/comicsol-studio/.venv/bin/python -m comicsol_studio \
+sudo -u comicsol /usr/local/bin/comicsol-studio \
   --data-root /var/lib/comicsol-studio --set-login
 
 sudo chown root:root /etc/comicsol-studio/environment
-sudo chmod 600 /etc/comicsol-studio/environment
+sudo chmod 0600 /etc/comicsol-studio/environment
 sudo cp /opt/comicsol-studio/deploy/comicsol-studio.service /etc/systemd/system/
 sudo systemctl daemon-reload
 sudo systemctl enable --now comicsol-studio
@@ -72,78 +58,46 @@ curl -fsS http://127.0.0.1:8766/healthz
 sudo systemctl status comicsol-studio
 ```
 
-Expect `{"status":"ok"}`. Keep `/var/lib/comicsol-studio` on persistent disk.
-Back up the complete data root while the service is stopped, or use a
-SQLite-consistent snapshot plus the files. Restore-test regularly.
+For Docker Compose deployment, see [docs/container-deployment.md](../docs/container-deployment.md).
 
 ## 3. Cloudflare Tunnel
 
-In the Cloudflare Zero Trust dashboard, create a remotely-managed Tunnel
-and follow Cloudflare's displayed `cloudflared` installation command on
-the VPS. Do **not** paste or commit the tunnel token.
+Point your Cloudflare Tunnel public hostname route `studio.comicsol.com` (`HTTP`) to
+`http://localhost:8766`. Studio itself protects `/studio/*`, `/api/*`, and `/logout` with
+`LoginGuard` + `HostGuard` + `CSRF`.
 
-Create a public hostname route:
-- Hostname: `studio.comicsol.com`
-- Type: `HTTP`
-- Service URL: `http://localhost:8766`
+## 4. Cloudflare Pages Landing
 
-Cloudflare Access is not required. Studio itself redirects visitors from `/studio/`
-to `/login` and returns HTTP 401 for unauthenticated API requests. If migrating an
-existing tunnel with an Access application, remove that Access application after
-verifying the Studio login through the new tunnel. Keep other Access applications intact.
-
-Test in an incognito browser: `/studio/` must show the username/password form;
-`/api/projects` and `/api/session` must return HTTP 401. Sign in, create a project,
-then sign out and verify the API is blocked again. Session cookies are Secure,
-HttpOnly and SameSite=Strict; sign-in attempts are limited to ten per five minutes
-across the workspace. Sessions persist across restarts and expire after seven days.
-Studio will refuse to start with a public origin until credentials are configured.
-This version remains a **single-creator** product, not a multi-tenant SaaS.
-
-To change or recover the password, run the same `--set-login` command over SSH.
-It revokes every old session immediately. Include `login.sqlite3` in data-root
-backups and reset the password after a restore to invalidate restored sessions.
-
-## 4. Cloudflare Pages landing
-
-Create Workers & Pages > Create > Pages > Connect to Git, select this repo.
-Use:
-- Production branch: `main`
-- Build command: `python3 deploy/build_landing.py --out public_site`
-- Build output directory: `public_site`
-- Root directory: repository root
-
-If the Pages builder's Python version is incompatible, no dependencies are
-required for this script beyond Python 3.11.
-In Pages > Custom domains, attach `comicsol.com` and optionally
-`www.comicsol.com`. Verify existing DNS records for email before changing
-anything. Cloudflare will configure necessary Pages DNS records.
-
-The public build deliberately excludes `/studio/`, `/api/` and the
-demo recording. All landing CTAs point at `https://studio.comicsol.com/studio/`.
-
-## 5. Verify
-
-- `https://comicsol.com` shows landing and book.
-- Open Studio points to `https://studio.comicsol.com/studio/`.
-- Unauthenticated Studio pages redirect to `/login`; API and file requests return 401.
-- The username/password login and Sign out both work without Cloudflare Access.
-- Authenticated Studio session receives Secure CSRF cookie; create, reload,
-  review, and PDF export all work.
-- VPS: `curl -fsS http://127.0.0.1:8766/healthz` reports healthy.
-- Cloudflare SSL/TLS is configured; never turn off browser HTTPS.
-- Backups and a restore test have been completed.
-
-## 6. Upgrades
+Build the public landing without `/studio/`, `/api/`, or `/demo/` directly from a clean
+checkout (requires only the pinned Rust toolchain in `rust-toolchain.toml`, no Python and no
+native `comic-sol` engine binary):
 
 ```bash
-sudo systemctl stop comicsol-studio
-cd /opt/comicsol-studio
-sudo git pull --ff-only origin main
-sudo .venv/bin/python -m pip install .
-sudo systemctl start comicsol-studio
-sudo systemctl status comicsol-studio
+cargo run --release --locked --bin comicsol-studio -- build-landing \
+  --out public_site \
+  --studio-origin https://studio.comicsol.com
 ```
 
-Validate the change on staging before upgrading production. Ensure the old
-data root is backed up; rolling back code may not support changed schema.
+If `comicsol-studio` is already installed on the host, you can invoke the binary directly:
+
+```bash
+/usr/local/bin/comicsol-studio build-landing \
+  --out public_site \
+  --studio-origin https://studio.comicsol.com
+```
+
+Automated deployment is wired in `.github/workflows/pages.yml` (`cloudflare-landing` job):
+- On pull requests: builds and validates `public_site` (uploading it as an artifact without
+  deploying to production).
+- On push/merge to `main`: builds `public_site` and deploys via `cloudflare/wrangler-action`
+  (`wrangler pages deploy public_site --project-name comicsol --branch main`) using repository
+  secrets `CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ACCOUNT_ID` (Direct Upload — no Cloudflare
+  Git-integration Python build required).
+- The `build` / `deploy` jobs in `.github/workflows/pages.yml` separately publish the
+  interactive GitHub Pages demo preview.
+
+## 5. Upgrades, Backups & Rollback
+
+See [docs/backup-restore.md](../docs/backup-restore.md),
+[docs/database-migration.md](../docs/database-migration.md), and
+[docs/rollback.md](../docs/rollback.md).

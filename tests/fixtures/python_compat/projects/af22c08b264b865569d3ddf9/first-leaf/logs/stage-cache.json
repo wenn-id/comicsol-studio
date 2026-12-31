@@ -1,0 +1,18 @@
+{
+  "schema_version": "1.0",
+  "stages": {
+    "planning": {
+      "artifacts": {
+        "plan/character-bible.json": "ee46dcfa66d4c44ed0f974b31175eb59ef8fca2aa4472858b43ec37683f6645c",
+        "plan/story-plan.json": "1741fc09256e545332bfe7f8266c5b12a22e9b8e4d597e7e7114da4888faa631"
+      },
+      "key": "c98cb68cba57a905af53e3925050c25fd5a167a6bd08e3e5b393b5cff3a8dd33"
+    },
+    "storyboard": {
+      "artifacts": {
+        "plan/storyboard.json": "93c7a28c9036f79d8d9c0afe044a19a08d3e543e821f24cf795b541df3ede635"
+      },
+      "key": "bf085bb7d3ec34b5ef69e7230f9eccbdb6148bd9313f4471d61ad1efb4ebe5af"
+    }
+  }
+}

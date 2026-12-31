@@ -1,0 +1,433 @@
+{
+  "engine": {
+    "body": {
+      "engine": {
+        "name": "comic-sol",
+        "version": "2.0.0rc6"
+      },
+      "layouts": {
+        "full-page": [
+          {
+            "height": 2272,
+            "width": 1472,
+            "x": 64,
+            "y": 64
+          }
+        ],
+        "hero-top-two-bottom": [
+          {
+            "height": 1176,
+            "width": 1472,
+            "x": 64,
+            "y": 64
+          },
+          {
+            "height": 1064,
+            "width": 720,
+            "x": 64,
+            "y": 1272
+          },
+          {
+            "height": 1064,
+            "width": 720,
+            "x": 816,
+            "y": 1272
+          }
+        ],
+        "three-horizontal": [
+          {
+            "height": 736,
+            "width": 1472,
+            "x": 64,
+            "y": 64
+          },
+          {
+            "height": 736,
+            "width": 1472,
+            "x": 64,
+            "y": 832
+          },
+          {
+            "height": 736,
+            "width": 1472,
+            "x": 64,
+            "y": 1600
+          }
+        ],
+        "two-horizontal": [
+          {
+            "height": 1120,
+            "width": 1472,
+            "x": 64,
+            "y": 64
+          },
+          {
+            "height": 1120,
+            "width": 1472,
+            "x": 64,
+            "y": 1216
+          }
+        ],
+        "two-top-hero-bottom": [
+          {
+            "height": 1064,
+            "width": 720,
+            "x": 64,
+            "y": 64
+          },
+          {
+            "height": 1064,
+            "width": 720,
+            "x": 816,
+            "y": 64
+          },
+          {
+            "height": 1176,
+            "width": 1472,
+            "x": 64,
+            "y": 1160
+          }
+        ]
+      },
+      "page": {
+        "height": 2400,
+        "width": 1600
+      }
+    },
+    "status": 200
+  },
+  "error_csrf": {
+    "body": {
+      "error": {
+        "code": "csrf_failed",
+        "details": [],
+        "hint": "Reload the page.",
+        "message": "Studio could not verify this request."
+      }
+    },
+    "status": 403
+  },
+  "error_invalid_host": {
+    "body": {
+      "error": {
+        "code": "invalid_host",
+        "details": [],
+        "hint": null,
+        "message": "Studio only answers on its loopback address."
+      }
+    },
+    "status": 400
+  },
+  "error_not_found": {
+    "body": {
+      "error": {
+        "code": "project_not_found",
+        "details": [],
+        "hint": null,
+        "message": "That project does not exist."
+      }
+    },
+    "status": 404
+  },
+  "error_origin": {
+    "body": {
+      "error": {
+        "code": "cross_origin",
+        "details": [],
+        "hint": null,
+        "message": "Studio refused a request from another site."
+      }
+    },
+    "status": 403
+  },
+  "error_stale_revision": {
+    "body": {
+      "error": {
+        "code": "stale_revision",
+        "details": [
+          "expected revision 999, current revision 1"
+        ],
+        "hint": "Reload the project to see the latest version.",
+        "message": "This project changed since you loaded it."
+      }
+    },
+    "status": 409
+  },
+  "healthz": {
+    "body": {
+      "status": "ok"
+    },
+    "status": 200
+  },
+  "project_generation_keys": [
+    "jobs",
+    "nextAction",
+    "phase",
+    "prepared",
+    "scopeState"
+  ],
+  "project_keys": [
+    "blockedReason",
+    "createdAt",
+    "engineProjectId",
+    "engineTitle",
+    "exports",
+    "generation",
+    "id",
+    "pages",
+    "pagesReviewed",
+    "panels",
+    "plan",
+    "references",
+    "revision",
+    "runs",
+    "settings",
+    "source",
+    "status",
+    "summary",
+    "thumbnail",
+    "title",
+    "updatedAt",
+    "warnings"
+  ],
+  "project_list_item_keys": [
+    "createdAt",
+    "id",
+    "pageCount",
+    "panelCount",
+    "panels",
+    "revision",
+    "status",
+    "thumbnail",
+    "title",
+    "updatedAt"
+  ],
+  "project_revision": 1,
+  "project_status": "STORYBOARDED",
+  "project_summary_keys": [
+    "blocked_reason",
+    "next_action",
+    "panels",
+    "project_id",
+    "stages",
+    "status",
+    "warnings"
+  ],
+  "session": {
+    "archiveSuffix": ".comic-sol-handoff",
+    "cache_control": "no-store",
+    "checks": {
+      "page": [
+        "face-action-obstruction",
+        "bubble-tail-direction",
+        "accidental-text-watermark"
+      ],
+      "panel": [
+        "character-identity",
+        "anatomy",
+        "action",
+        "composition",
+        "continuity",
+        "text-free",
+        "technical"
+      ],
+      "traits": [
+        "face",
+        "hair",
+        "age-appearance",
+        "clothing",
+        "accessories",
+        "proportions",
+        "immutable-traits"
+      ]
+    },
+    "engine": {
+      "name": "comic-sol",
+      "version": "2.0.0rc6"
+    },
+    "keys": [
+      "archiveSuffix",
+      "checks",
+      "csrfToken",
+      "engine",
+      "layouts",
+      "limits",
+      "loginEnabled",
+      "page",
+      "providers",
+      "upload"
+    ],
+    "layouts": {
+      "full-page": [
+        {
+          "height": 2272,
+          "width": 1472,
+          "x": 64,
+          "y": 64
+        }
+      ],
+      "hero-top-two-bottom": [
+        {
+          "height": 1176,
+          "width": 1472,
+          "x": 64,
+          "y": 64
+        },
+        {
+          "height": 1064,
+          "width": 720,
+          "x": 64,
+          "y": 1272
+        },
+        {
+          "height": 1064,
+          "width": 720,
+          "x": 816,
+          "y": 1272
+        }
+      ],
+      "three-horizontal": [
+        {
+          "height": 736,
+          "width": 1472,
+          "x": 64,
+          "y": 64
+        },
+        {
+          "height": 736,
+          "width": 1472,
+          "x": 64,
+          "y": 832
+        },
+        {
+          "height": 736,
+          "width": 1472,
+          "x": 64,
+          "y": 1600
+        }
+      ],
+      "two-horizontal": [
+        {
+          "height": 1120,
+          "width": 1472,
+          "x": 64,
+          "y": 64
+        },
+        {
+          "height": 1120,
+          "width": 1472,
+          "x": 64,
+          "y": 1216
+        }
+      ],
+      "two-top-hero-bottom": [
+        {
+          "height": 1064,
+          "width": 720,
+          "x": 64,
+          "y": 64
+        },
+        {
+          "height": 1064,
+          "width": 720,
+          "x": 816,
+          "y": 64
+        },
+        {
+          "height": 1176,
+          "width": 1472,
+          "x": 64,
+          "y": 1160
+        }
+      ]
+    },
+    "limits": {
+      "pages": [
+        1,
+        4
+      ],
+      "panels": 12,
+      "sourceBytes": 204800
+    },
+    "loginEnabled": false,
+    "page": {
+      "height": 2400,
+      "width": 1600
+    },
+    "providers": {
+      "planners": [],
+      "renderers": [],
+      "reviewers": []
+    },
+    "status": 200,
+    "upload": {
+      "formats": [
+        "png",
+        "jpeg",
+        "webp"
+      ],
+      "maxBytes": 41943040
+    }
+  },
+  "starters": {
+    "body": [
+      {
+        "characters": [
+          "Ilya"
+        ],
+        "id": "minimal-one-page",
+        "layouts": [
+          "full-page"
+        ],
+        "logline": "A rooftop gardener protects a fragile sign of renewal.",
+        "pages": 1,
+        "panels": 1,
+        "title": "First Leaf",
+        "tone": [
+          "quiet",
+          "hopeful"
+        ]
+      },
+      {
+        "characters": [
+          "Mara",
+          "Sol"
+        ],
+        "id": "dialogue-two-page",
+        "layouts": [
+          "two-horizontal",
+          "two-horizontal"
+        ],
+        "logline": "Two estranged friends use one delayed train to finally say what separated them.",
+        "pages": 2,
+        "panels": 4,
+        "title": "Between Trains",
+        "tone": [
+          "intimate",
+          "bittersweet",
+          "hopeful"
+        ]
+      },
+      {
+        "characters": [
+          "Tavi"
+        ],
+        "id": "action-focused",
+        "layouts": [
+          "hero-top-two-bottom",
+          "two-top-hero-bottom"
+        ],
+        "logline": "A bicycle courier outruns a retracting skybridge to deliver urgent medicine.",
+        "pages": 2,
+        "panels": 6,
+        "title": "Crosswind Run",
+        "tone": [
+          "kinetic",
+          "urgent",
+          "optimistic"
+        ]
+      }
+    ],
+    "status": 200
+  }
+}
