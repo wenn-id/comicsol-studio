@@ -193,9 +193,10 @@ jobs:
           mkdir -p /tmp/studio-backup-ci
           docker run --rm --volumes-from studio-ci:ro -v /tmp/studio-backup-ci:/backup \
             debian:trixie-slim tar -czf /backup/backup.tar.gz -C /var/lib/comicsol-studio .
-          tar -tzf /tmp/studio-backup-ci/backup.tar.gz | grep -q '^\./studio\.sqlite3$'
-          tar -tzf /tmp/studio-backup-ci/backup.tar.gz | grep -q '^\./login\.sqlite3$'
-          tar -tzf /tmp/studio-backup-ci/backup.tar.gz | grep -q '^\./projects/'
+          listing="$(tar -tzf /tmp/studio-backup-ci/backup.tar.gz)"
+          echo "$listing" | grep -q '^\./studio\.sqlite3$'
+          echo "$listing" | grep -q '^\./login\.sqlite3$'
+          echo "$listing" | grep -q '^\./projects/'
           rm -rf /tmp/studio-backup-ci
       - name: Verify compose.yaml forwards optional environment settings
         run: |
