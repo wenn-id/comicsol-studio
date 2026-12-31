@@ -86,14 +86,15 @@ If `comicsol-studio` is already installed on the host, you can invoke the binary
   --studio-origin https://studio.comicsol.com
 ```
 
-In the Cloudflare Pages project settings for `comicsol.com`:
-- **Build command**: `cargo run --release --locked --bin comicsol-studio -- build-landing --out public_site --studio-origin https://studio.comicsol.com`
-- **Build output directory**: `public_site`
-
-Update this Cloudflare Pages build command from the legacy `python3 deploy/build_landing.py`
-command and verify a green preview deployment before deploying the Python removal to production.
-(The GitHub Pages workflow in `.github/workflows/pages.yml` builds a separate interactive demo
-preview.)
+Automated deployment is wired in `.github/workflows/pages.yml` (`cloudflare-landing` job):
+- On pull requests: builds and validates `public_site` (uploading it as an artifact without
+  deploying to production).
+- On push/merge to `main`: builds `public_site` and deploys via `cloudflare/wrangler-action`
+  (`wrangler pages deploy public_site --project-name comicsol --branch main`) using repository
+  secrets `CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ACCOUNT_ID` (Direct Upload — no Cloudflare
+  Git-integration Python build required).
+- The `build` / `deploy` jobs in `.github/workflows/pages.yml` separately publish the
+  interactive GitHub Pages demo preview.
 
 ## 5. Upgrades, Backups & Rollback
 

@@ -19,4 +19,4 @@
 
 ## Exact Next Step
 
-Monitor CI on the updated PR #19 commit (`ci` + `pages-preview`), update PR #19 review threads with commit evidence, and await user review/merge (do NOT merge into `main`; update Cloudflare Pages dashboard build command to `cargo run --release --locked --bin comicsol-studio -- build-landing --out public_site --studio-origin https://studio.comicsol.com` before production cutover).
+Monitor CI on the updated PR #19 commit (`ci` + `pages-preview` including `cloudflare-landing`), update PR #19 thread #3, and await user review/merge (do NOT merge into `main`; Cloudflare Pages landing deploys automatically on push/merge to `main` via `cloudflare/wrangler-action`).
