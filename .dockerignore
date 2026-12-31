@@ -1,5 +1,6 @@
 .git/
 .github/
+.engine-bin/
 target/
 node_modules/
 _site/
